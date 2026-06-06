@@ -1,25 +1,6 @@
 /*
  * © Copyright 2018 Alyssa Rosenzweig
- *
- * Permission is hereby granted, free of charge, to any person obtaining a
- * copy of this software and associated documentation files (the "Software"),
- * to deal in the Software without restriction, including without limitation
- * the rights to use, copy, modify, merge, publish, distribute, sublicense,
- * and/or sell copies of the Software, and to permit persons to whom the
- * Software is furnished to do so, subject to the following conditions:
- *
- * The above copyright notice and this permission notice (including the next
- * paragraph) shall be included in all copies or substantial portions of the
- * Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
- * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- * SOFTWARE.
- *
+ * SPDX-License-Identifier: MIT
  */
 
 #ifndef __BUILDER_H__
@@ -131,7 +112,7 @@ struct panfrost_context {
    enum pan_dirty_3d dirty;
 
    /* Per shader stage dirty state */
-   enum pan_dirty_shader dirty_shader[PIPE_SHADER_TYPES];
+   enum pan_dirty_shader dirty_shader[MESA_SHADER_STAGES];
 
    /* Unowned pools, so manage yourself. */
    struct panfrost_pool descs, shaders;
@@ -180,12 +161,12 @@ struct panfrost_context {
     * it is disabled, just equal to plain vertex count */
    unsigned padded_count;
 
-   struct panfrost_constant_buffer constant_buffer[PIPE_SHADER_TYPES];
+   struct panfrost_constant_buffer constant_buffer[MESA_SHADER_STAGES];
    struct panfrost_rasterizer *rasterizer;
    struct panfrost_vertex_state *vertex;
 
-   struct panfrost_uncompiled_shader *uncompiled[PIPE_SHADER_TYPES];
-   struct panfrost_compiled_shader *prog[PIPE_SHADER_TYPES];
+   struct panfrost_uncompiled_shader *uncompiled[MESA_SHADER_STAGES];
+   struct panfrost_compiled_shader *prog[MESA_SHADER_STAGES];
 
    struct pipe_vertex_buffer vertex_buffers[PIPE_MAX_ATTRIBS];
    uint32_t vb_mask;
@@ -193,19 +174,22 @@ struct panfrost_context {
    /* Bound CL global buffers */
    struct util_dynarray global_buffers;
 
-   struct pipe_shader_buffer ssbo[PIPE_SHADER_TYPES][PIPE_MAX_SHADER_BUFFERS];
-   uint32_t ssbo_mask[PIPE_SHADER_TYPES];
+   struct pipe_shader_buffer ssbo[MESA_SHADER_STAGES][PIPE_MAX_SHADER_BUFFERS];
+   uint32_t ssbo_mask[MESA_SHADER_STAGES];
 
-   struct pipe_image_view images[PIPE_SHADER_TYPES][PIPE_MAX_SHADER_IMAGES];
-   uint32_t image_mask[PIPE_SHADER_TYPES];
+   struct pipe_image_view images[MESA_SHADER_STAGES][PIPE_MAX_SHADER_IMAGES];
+   uint32_t image_mask[MESA_SHADER_STAGES];
 
-   struct panfrost_sampler_state *samplers[PIPE_SHADER_TYPES][PIPE_MAX_SAMPLERS];
-   unsigned sampler_count[PIPE_SHADER_TYPES];
-   uint32_t valid_samplers[PIPE_SHADER_TYPES];
+   struct panfrost_sampler_state *samplers[MESA_SHADER_STAGES][PIPE_MAX_SAMPLERS];
+   unsigned sampler_count[MESA_SHADER_STAGES];
+   uint32_t valid_samplers[MESA_SHADER_STAGES];
 
    struct panfrost_sampler_view
-      *sampler_views[PIPE_SHADER_TYPES][PIPE_MAX_SHADER_SAMPLER_VIEWS];
-   unsigned sampler_view_count[PIPE_SHADER_TYPES];
+      *sampler_views[MESA_SHADER_STAGES][PIPE_MAX_SHADER_SAMPLER_VIEWS];
+   unsigned sampler_view_count[MESA_SHADER_STAGES];
+   struct {
+      BITSET_DECLARE(mask, PIPE_MAX_SHADER_SAMPLER_VIEWS);
+   } texture_buffer[MESA_SHADER_STAGES];
 
    struct blitter_context *blitter;
 
@@ -241,6 +225,7 @@ struct panfrost_context {
 
    union {
       struct panfrost_csf_context csf;
+      struct panfrost_jm_context jm;
    };
 
    struct {
@@ -302,6 +287,7 @@ enum {
    PAN_SYSVAL_XFB = 17,
    PAN_SYSVAL_NUM_VERTICES = 18,
    PAN_SYSVAL_PRINTF_BUFFER = 19,
+   PAN_SYSVAL_IMAGE_SAMPLES = 20,
 };
 
 #define PAN_TXS_SYSVAL_ID(texidx, dim, is_array)                               \
@@ -360,6 +346,13 @@ struct panfrost_fs_key {
    uint8_t clip_plane_enable;
 
    bool line_smooth;
+
+   /* The VS varying layout determines how the FS is compiled (LD_VAR vs
+    * LD_VAR_BUF and byte offsets). Include the full layout in the key so
+    * the disk cache and in-memory variant cache correctly distinguish FS
+    * binaries compiled against different VS layouts.
+    */
+   struct pan_varying_layout vs_varying_layout;
 };
 
 struct panfrost_vs_key {
@@ -411,11 +404,14 @@ struct panfrost_uncompiled_shader {
     */
    const nir_shader *nir;
 
-   /* A SHA1 of the serialized NIR for the disk cache. */
-   unsigned char nir_sha1[20];
+   /* A BLAKE3 of the serialized NIR for the disk cache. */
+   unsigned char nir_blake3[BLAKE3_KEY_LEN];
 
    /* Stream output information */
    struct pipe_stream_output_info stream_output;
+
+   /* Varying layout (if known) */
+   struct pan_varying_layout vs_varying_layout;
 
    /** Lock for the variants array */
    simple_mtx_t lock;
@@ -468,8 +464,10 @@ bool panfrost_nir_remove_fragcolor_stores(nir_shader *s, unsigned nr_cbufs);
 bool panfrost_nir_lower_sysvals(nir_shader *s, unsigned arch,
                                 struct panfrost_sysvals *sysvals);
 
-bool panfrost_nir_lower_res_indices(nir_shader *shader,
-                                    struct pan_compile_inputs *inputs);
+bool panfrost_nir_lower_res_indices(nir_shader *shader, uint64_t gpu_id);
+
+bool panfrost_nir_lower_pls(nir_shader *shader,
+                            struct panfrost_screen *screen);
 
 /** (Vertex buffer index, divisor) tuple that will become an Attribute Buffer
  * Descriptor at draw-time on Midgard
@@ -514,7 +512,7 @@ void panfrost_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
 bool panfrost_render_condition_check(struct panfrost_context *ctx);
 
 void panfrost_update_shader_variant(struct panfrost_context *ctx,
-                                    enum pipe_shader_type type);
+                                    mesa_shader_stage type);
 
 void panfrost_analyze_sysvals(struct panfrost_compiled_shader *ss);
 
@@ -541,7 +539,7 @@ panfrost_dirty_state_all(struct panfrost_context *ctx)
 {
    ctx->dirty = ~0;
 
-   for (unsigned i = 0; i < PIPE_SHADER_TYPES; ++i)
+   for (unsigned i = 0; i < MESA_SHADER_STAGES; ++i)
       ctx->dirty_shader[i] = ~0;
 }
 
@@ -550,10 +548,16 @@ panfrost_clean_state_3d(struct panfrost_context *ctx)
 {
    ctx->dirty = 0;
 
-   for (unsigned i = 0; i < PIPE_SHADER_TYPES; ++i) {
-      if (i != PIPE_SHADER_COMPUTE)
+   for (unsigned i = 0; i < MESA_SHADER_STAGES; ++i) {
+      if (i != MESA_SHADER_COMPUTE)
          ctx->dirty_shader[i] = 0;
    }
+}
+
+static inline bool
+panfrost_occlusion_query_active(struct panfrost_context *ctx)
+{
+   return ctx->occlusion_query && ctx->active_queries;
 }
 
 void panfrost_set_batch_masks_blend(struct panfrost_batch *batch);
@@ -561,7 +565,7 @@ void panfrost_set_batch_masks_blend(struct panfrost_batch *batch);
 void panfrost_set_batch_masks_zs(struct panfrost_batch *batch);
 
 void panfrost_track_image_access(struct panfrost_batch *batch,
-                                 enum pipe_shader_type stage,
+                                 mesa_shader_stage stage,
                                  struct pipe_image_view *image);
 
 void panfrost_context_reinit(struct panfrost_context *ctx);

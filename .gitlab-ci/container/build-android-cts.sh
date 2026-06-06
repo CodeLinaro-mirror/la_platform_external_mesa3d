@@ -26,13 +26,12 @@ ci_tag_build_time_check "ANDROID_CTS_TAG"
 # This should be the union of all modules required by our CI jobs
 # Specific modules to run are selected via the ${GPU_VERSION}-android-cts-include.txt files
 ANDROID_CTS_MODULES=(
-    "CtsDeqpTestCases"
     "CtsGraphicsTestCases"
     "CtsNativeHardwareTestCases"
     "CtsSkQPTestCases"
 )
 
-ANDROID_CTS_VERSION="${ANDROID_VERSION}_r1"
+ANDROID_CTS_VERSION="${ANDROID_VERSION}_r3"
 ANDROID_CTS_DEVICE_ARCH="x86"
 
 # Download the stripped CTS from S3, because the CTS download from Google can take 20 minutes

@@ -1,4 +1,17 @@
-EGL_EXT_create_context_robustness support on Panfrost V10+
-GL_ARB_robust_buffer_access_behavior, GL_KHR_robust_buffer_access_behavior and GL_KHR_robustness support on Panfrost
-VK_EXT_mutable_descriptor_type on panvk/v9+
-GL_KHR_robustness on v3d
+cl_khr_subgroup_rotate on radeonsi
+cl_khr_subgroup_rotate on iris
+VK_EXT_shader_uniform_buffer_unsized_array on panvk
+VK_KHR_shader_constant_data on RADV
+VK_EXT_dynamic_rendering_unused_attachments on panvk
+protectedMemory support on RADV/GFX10+ and VEGA10
+VK_KHR_performance_query on RADV/GFX11
+VK_EXT_conservative_rasterization on panvk
+shaderImageGatherExtended on pvr
+static C++ stdlib required on rusticl to workaround applications using their own C++ stdlib
+VK_EXT_pipeline_protected_access on RADV
+VK_EXT_extended_dynamic_state3 on panvk
+GL_ARB_texture_query_lod on panfrost/v9+
+VK_KHR_maintenance11 on RADV
+OpenCL 3.1 support for rusticl on asahi, iris, radeonsi, llvmpipe and zink
+VK_KHR_workgroup_memory_explicit_layout on pvr
+VK_KHR_maintenance5 on pvr

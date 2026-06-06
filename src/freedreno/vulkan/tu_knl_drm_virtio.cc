@@ -6,7 +6,8 @@
  * Kernel interface layer for turnip running on virtio_gpu (aka virtgpu)
  */
 
-#include "tu_knl.h"
+#include "drm-uapi/msm_drm.h"
+#include "drm-uapi/virtgpu_drm.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -14,24 +15,26 @@
 #include <sys/mman.h>
 #include <xf86drm.h>
 
-#include "vk_util.h"
-
-#include "drm-uapi/msm_drm.h"
-#include "drm-uapi/virtgpu_drm.h"
-#include "util/u_debug.h"
 #include "util/hash_table.h"
 #include "util/libsync.h"
+#include "util/u_debug.h"
 #include "util/u_process.h"
+#include "vk_util.h"
 
 #include "tu_cmd_buffer.h"
 #include "tu_cs.h"
 #include "tu_device.h"
 #include "tu_dynamic_rendering.h"
+#include "tu_knl.h"
 #include "tu_knl_drm.h"
 #include "tu_queue.h"
 
+/* NOLINTBEGIN */
+/* clang-format off */
 #include "vdrm.h"
 #include "msm_proto.h"
+/* clang-format on */
+/* NOLINTEND */
 
 struct tu_userspace_fence_cmd {
    uint32_t pkt[4];    /* first 4 dwords of packet */
@@ -345,35 +348,34 @@ virtio_device_check_status(struct tu_device *device)
 }
 
 static int
-virtio_submitqueue_new(struct tu_device *dev,
-                       int priority,
-                       uint32_t *queue_id)
+virtio_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
 {
    MESA_TRACE_FUNC();
 
-   assert(priority >= 0 &&
-          priority < dev->physical_device->submitqueue_priority_count);
+   assert(queue->priority >= 0 &&
+          queue->priority < dev->physical_device->submitqueue_priority_count);
 
    struct drm_msm_submitqueue req = {
-      .flags = dev->physical_device->info->chip >= 7 &&
-         dev->physical_device->has_preemption ?
-         MSM_SUBMITQUEUE_ALLOW_PREEMPT : 0,
-      .prio = priority,
+      .flags = queue->type == TU_QUEUE_SPARSE ? MSM_SUBMITQUEUE_VM_BIND :
+         (dev->physical_device->info->chip >= 7 &&
+          dev->physical_device->has_preemption ?
+          MSM_SUBMITQUEUE_ALLOW_PREEMPT : 0),
+      .prio = queue->priority,
    };
 
    int ret = virtio_simple_ioctl(dev->vdev->vdrm, DRM_IOCTL_MSM_SUBMITQUEUE_NEW, &req);
    if (ret)
       return ret;
 
-   *queue_id = req.id;
+   queue->msm_queue_id = req.id;
    return 0;
 }
 
 static void
-virtio_submitqueue_close(struct tu_device *dev, uint32_t queue_id)
+virtio_submitqueue_close(struct tu_device *dev, struct tu_queue *queue)
 {
    MESA_TRACE_FUNC();
-   virtio_simple_ioctl(dev->vdev->vdrm, DRM_IOCTL_MSM_SUBMITQUEUE_CLOSE, &queue_id);
+   virtio_simple_ioctl(dev->vdev->vdrm, DRM_IOCTL_MSM_SUBMITQUEUE_CLOSE, &queue->msm_queue_id);
 }
 
 static bool
@@ -428,10 +430,11 @@ tu_wait_fence(struct tu_device *dev,
       if (ret)
          goto out;
 
-      if (os_time_get_nano() >= end_time)
-         break;
-
       ret = rsp->ret;
+
+      if (timeout_ns != OS_TIMEOUT_INFINITE &&
+          os_time_get_nano() >= end_time)
+         break;
    } while (ret == -ETIMEDOUT);
 
 out:
@@ -440,7 +443,7 @@ out:
    return VK_ERROR_UNKNOWN;
 }
 
-VkResult
+static VkResult
 virtio_queue_wait_fence(struct tu_queue *queue, uint32_t fence,
                         uint64_t timeout_ns)
 {
@@ -594,7 +597,7 @@ tu_bo_init(struct tu_device *dev,
       if (!new_ptr) {
          dev->submit_bo_count--;
          mtx_unlock(&dev->bo_mutex);
-         vdrm_bo_close(dev->vdev->vdrm, bo->gem_handle);
+         vdrm_bo_close(dev->vdev->vdrm, gem_handle);
          return VK_ERROR_OUT_OF_HOST_MEMORY;
       }
 
@@ -602,13 +605,18 @@ tu_bo_init(struct tu_device *dev,
       dev->submit_bo_list_size = new_len;
    }
 
+   bool implicit_sync = flags & TU_BO_ALLOC_IMPLICIT_SYNC;
    bool dump = flags & TU_BO_ALLOC_ALLOW_DUMP;
    dev->submit_bo_list[idx] = (struct drm_msm_gem_submit_bo) {
       .flags = MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE |
-               COND(dump, MSM_SUBMIT_BO_DUMP),
+               COND(dump, MSM_SUBMIT_BO_DUMP) |
+               COND(!implicit_sync, MSM_SUBMIT_BO_NO_IMPLICIT),
       .handle = bo->res_id,
       .presumed = iova,
    };
+
+   if (implicit_sync)
+      dev->implicit_sync_bo_count++;
 
    *bo = (struct tu_bo) {
       .gem_handle = gem_handle,
@@ -618,6 +626,7 @@ tu_bo_init(struct tu_device *dev,
       .name = name,
       .refcnt = 1,
       .submit_bo_list_idx = idx,
+      .implicit_sync = implicit_sync,
       .base = base,
    };
 
@@ -670,6 +679,7 @@ virtio_bo_init(struct tu_device *dev,
                uint64_t client_iova,
                VkMemoryPropertyFlags mem_property,
                enum tu_bo_alloc_flags flags,
+               struct tu_sparse_vma *lazy_vma,
                const char *name)
 {
    MESA_TRACE_FUNC();
@@ -678,7 +688,7 @@ virtio_bo_init(struct tu_device *dev,
          .hdr = MSM_CCMD(GEM_NEW, sizeof(req)),
          .size = size,
    };
-   VkResult result;
+   VkResult result = VK_SUCCESS;
    uint32_t res_id;
    struct tu_bo *bo;
 
@@ -708,10 +718,14 @@ virtio_bo_init(struct tu_device *dev,
 
    assert(!(flags & TU_BO_ALLOC_DMABUF));
 
-   mtx_lock(&dev->vma_mutex);
-   result = virtio_allocate_userspace_iova_locked(dev, 0, size, client_iova,
-                                                  flags, &req.iova);
-   mtx_unlock(&dev->vma_mutex);
+   if (lazy_vma) {
+      req.iova = lazy_vma->msm.iova;
+   } else {
+      mtx_lock(&dev->vma_mutex);
+      result = virtio_allocate_userspace_iova_locked(dev, 0, size, client_iova,
+                                                     flags, &req.iova);
+      mtx_unlock(&dev->vma_mutex);
+   }
 
    if (result != VK_SUCCESS)
       return result;
@@ -743,6 +757,8 @@ virtio_bo_init(struct tu_device *dev,
    }
 
    *out_bo = bo;
+   if (lazy_vma)
+      lazy_vma->msm.backs_lazy_bo = true;
 
    /* We don't use bo->name here because for the !TU_DEBUG=bo case bo->name is NULL. */
    tu_bo_set_kernel_name(dev, bo, name);
@@ -763,9 +779,11 @@ virtio_bo_init(struct tu_device *dev,
    return VK_SUCCESS;
 
 fail:
-   mtx_lock(&dev->vma_mutex);
-   util_vma_heap_free(&dev->vma, req.iova, size);
-   mtx_unlock(&dev->vma_mutex);
+   if (!lazy_vma) {
+      mtx_lock(&dev->vma_mutex);
+      util_vma_heap_free(&dev->vma, req.iova, size);
+      mtx_unlock(&dev->vma_mutex);
+   }
    return result;
 }
 
@@ -773,12 +791,14 @@ static VkResult
 virtio_bo_init_dmabuf(struct tu_device *dev,
                    struct tu_bo **out_bo,
                    uint64_t size,
+                   enum tu_bo_alloc_flags flags,
                    int prime_fd)
 {
    MESA_TRACE_FUNC();
    struct vdrm_device *vdrm = dev->vdev->vdrm;
    VkResult result;
    struct tu_bo* bo = NULL;
+   flags = (enum tu_bo_alloc_flags)(flags | TU_BO_ALLOC_DMABUF);
 
    /* lseek() to get the real size */
    off_t real_size = lseek(prime_fd, 0, SEEK_END);
@@ -796,7 +816,6 @@ virtio_bo_init_dmabuf(struct tu_device *dev,
     * to happen in parallel.
     */
    u_rwlock_wrlock(&dev->dma_bo_lock);
-   mtx_lock(&dev->vma_mutex);
 
    uint32_t handle, res_id;
    uint64_t iova;
@@ -809,7 +828,7 @@ virtio_bo_init_dmabuf(struct tu_device *dev,
 
    res_id = vdrm_handle_to_res_id(vdrm, handle);
    if (!res_id) {
-      /* XXX gem_handle potentially leaked here since no refcnt */
+      vdrm_bo_close(vdrm, handle);
       result = vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
       goto out_unlock;
    }
@@ -826,26 +845,28 @@ virtio_bo_init_dmabuf(struct tu_device *dev,
 
    bo->res_id = res_id;
 
-   result = virtio_allocate_userspace_iova_locked(dev, handle, size, 0,
-                                                  TU_BO_ALLOC_DMABUF, &iova);
+   mtx_lock(&dev->vma_mutex);
+   result = virtio_allocate_userspace_iova_locked(dev, handle, size, 0, flags,
+                                                  &iova);
+   mtx_unlock(&dev->vma_mutex);
    if (result != VK_SUCCESS) {
-      vdrm_bo_close(dev->vdev->vdrm, handle);
+      vdrm_bo_close(vdrm, handle);
       goto out_unlock;
    }
 
    result =
-      tu_bo_init(dev, NULL, bo, handle, size, iova, TU_BO_ALLOC_NO_FLAGS, "dmabuf");
+      tu_bo_init(dev, NULL, bo, handle, size, iova, flags, "dmabuf");
    if (result != VK_SUCCESS) {
+      mtx_lock(&dev->vma_mutex);
       util_vma_heap_free(&dev->vma, iova, size);
+      mtx_unlock(&dev->vma_mutex);
       memset(bo, 0, sizeof(*bo));
    } else {
       *out_bo = bo;
+      set_iova(dev, bo->res_id, iova);
    }
 
-   set_iova(dev, bo->res_id, iova);
-
 out_unlock:
-   mtx_unlock(&dev->vma_mutex);
    u_rwlock_wrunlock(&dev->dma_bo_lock);
    return result;
 }
@@ -874,6 +895,76 @@ virtio_bo_allow_dump(struct tu_device *dev, struct tu_bo *bo)
    mtx_lock(&dev->bo_mutex);
    dev->submit_bo_list[bo->submit_bo_list_idx].flags |= MSM_SUBMIT_BO_DUMP;
    mtx_unlock(&dev->bo_mutex);
+}
+
+static void
+virtio_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+{
+   assert(bo->gem_handle);
+
+   u_rwlock_rdlock(&dev->dma_bo_lock);
+
+   if (!p_atomic_dec_zero(&bo->refcnt)) {
+      u_rwlock_rdunlock(&dev->dma_bo_lock);
+      return;
+   }
+
+   tu_debug_bos_del(dev, bo);
+   tu_dump_bo_del(dev, bo);
+
+   if (bo->map)
+      munmap(bo->map, bo->size);
+
+   tu_bo_list_del(dev, bo);
+
+   assert(dev->physical_device->has_set_iova);
+   tu_bo_make_zombie(dev, bo);
+
+   u_rwlock_rdunlock(&dev->dma_bo_lock);
+}
+
+static VkResult
+virtio_sparse_vma_init(struct tu_device *dev,
+                       struct vk_object_base *base,
+                       struct tu_sparse_vma *out_vma,
+                       uint64_t *out_iova,
+                       enum tu_sparse_vma_flags flags,
+                       uint64_t size, uint64_t client_iova)
+{
+   VkResult result;
+   enum tu_bo_alloc_flags bo_flags =
+      (flags & TU_SPARSE_VMA_REPLAYABLE) ? TU_BO_ALLOC_REPLAYABLE :
+      (enum tu_bo_alloc_flags)0;
+
+   out_vma->msm.size = size;
+
+   mtx_lock(&dev->vma_mutex);
+   result = virtio_allocate_userspace_iova_locked(dev, 0, size, client_iova,
+                                                  bo_flags, &out_vma->msm.iova);
+   mtx_unlock(&dev->vma_mutex);
+
+   if (result != VK_SUCCESS)
+      return result;
+
+   assert(!(flags & TU_SPARSE_VMA_MAP_ZERO));
+
+   *out_iova = out_vma->msm.iova;
+
+   return result;
+}
+
+static void
+virtio_sparse_vma_finish(struct tu_device *dev,
+                         struct tu_sparse_vma *vma)
+{
+   /* For has_set_iova, if a lazy BO was mapped into this sparse VMA
+    * the allocation will be handed off to the zombie VMA mechanism.
+    */
+   if (!vma->msm.backs_lazy_bo) {
+      mtx_lock(&dev->vma_mutex);
+      util_vma_heap_free(&dev->vma, vma->msm.iova, vma->msm.size);
+      mtx_unlock(&dev->vma_mutex);
+   }
 }
 
 static VkResult
@@ -999,7 +1090,7 @@ virtio_queue_submit(struct tu_queue *queue, void *_submit,
       struct vk_sync *sync = waits[i].sync;
 
       in_syncobjs[i] = (struct drm_virtgpu_execbuffer_syncobj) {
-         .handle = tu_syncobj_from_vk_sync(sync),
+         .handle = vk_sync_as_drm_syncobj(sync)->syncobj,
          .flags = 0,
          .point = waits[i].wait_value,
       };
@@ -1009,7 +1100,7 @@ virtio_queue_submit(struct tu_queue *queue, void *_submit,
       struct vk_sync *sync = signals[i].sync;
 
       out_syncobjs[i] = (struct drm_virtgpu_execbuffer_syncobj) {
-         .handle = tu_syncobj_from_vk_sync(sync),
+         .handle = vk_sync_as_drm_syncobj(sync)->syncobj,
          .flags = 0,
          .point = signals[i].signal_value,
       };
@@ -1091,35 +1182,6 @@ virtio_queue_submit(struct tu_queue *queue, void *_submit,
       u_trace_submission_data->gpu_ts_offset = gpu_offset;
    }
 
-   for (uint32_t i = 0; i < wait_count; i++) {
-      if (!vk_sync_is_tu_timeline_sync(waits[i].sync))
-         continue;
-
-      struct tu_timeline_sync *sync =
-         container_of(waits[i].sync, struct tu_timeline_sync, base);
-
-      assert(sync->state != TU_TIMELINE_SYNC_STATE_RESET);
-
-      /* Set SIGNALED to the state of the wait timeline sync since this means the syncobj
-       * is done and ready again so this can be garbage-collectioned later.
-       */
-      sync->state = TU_TIMELINE_SYNC_STATE_SIGNALED;
-   }
-
-   for (uint32_t i = 0; i < signal_count; i++) {
-      if (!vk_sync_is_tu_timeline_sync(signals[i].sync))
-         continue;
-
-      struct tu_timeline_sync *sync =
-         container_of(signals[i].sync, struct tu_timeline_sync, base);
-
-      assert(sync->state == TU_TIMELINE_SYNC_STATE_RESET);
-      /* Set SUBMITTED to the state of the signal timeline sync so we could wait for
-       * this timeline sync until completed if necessary.
-       */
-      sync->state = TU_TIMELINE_SYNC_STATE_SUBMITTED;
-   }
-
 fail_submit:
    vk_free(&queue->device->vk.alloc, req);
 fail_alloc_req:
@@ -1145,12 +1207,14 @@ static const struct tu_knl virtio_knl_funcs = {
       .bo_export_dmabuf = virtio_bo_export_dmabuf,
       .bo_map = virtio_bo_map,
       .bo_allow_dump = virtio_bo_allow_dump,
-      .bo_finish = tu_drm_bo_finish,
+      .bo_finish = virtio_bo_finish,
       .submit_create = msm_submit_create,
       .submit_finish = msm_submit_finish,
       .submit_add_entries = msm_submit_add_entries,
       .queue_submit = virtio_queue_submit,
       .queue_wait_fence = virtio_queue_wait_fence,
+      .sparse_vma_init = virtio_sparse_vma_init,
+      .sparse_vma_finish = virtio_sparse_vma_finish,
 };
 
 VkResult
@@ -1277,7 +1341,9 @@ tu_knl_drm_virtio_load(struct tu_instance *instance,
    device->va_size        = caps.u.msm.va_size;
    device->ubwc_config.highest_bank_bit = caps.u.msm.highest_bank_bit;
    device->has_set_iova   = true;
+   device->has_lazy_bos   = true;
    device->has_preemption = has_preemption;
+   device->is_perf_cntr_selectable = true;
    device->uche_trap_base = uche_trap_base;
 
    device->ubwc_config.bank_swizzle_levels = bank_swizzle_levels;
@@ -1293,9 +1359,11 @@ tu_knl_drm_virtio_load(struct tu_instance *instance,
 
    device->syncobj_type = syncobj_type;
 
-   /* we don't support DRM_CAP_SYNCOBJ_TIMELINE, but drm-shim does */
+   /* msm didn't expose DRM_CAP_SYNCOBJ_TIMELINE until kernel 6.15, so emulate timeline
+    * semaphores if necessary.
+    */
    if (!(device->syncobj_type.features & VK_SYNC_FEATURE_TIMELINE))
-      device->timeline_type = vk_sync_timeline_get_type(&tu_timeline_sync_type);
+      device->timeline_type = vk_sync_timeline_get_type(&device->syncobj_type);
 
    device->sync_types[0] = &device->syncobj_type;
    device->sync_types[1] = &device->timeline_type.sync;

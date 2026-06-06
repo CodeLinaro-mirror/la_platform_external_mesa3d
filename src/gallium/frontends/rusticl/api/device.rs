@@ -1,3 +1,6 @@
+// Copyright 2020 Red Hat.
+// SPDX-License-Identifier: MIT
+
 use crate::api::icd::*;
 use crate::api::types::IdpAccelProps;
 use crate::api::util::*;
@@ -14,7 +17,6 @@ use rusticl_proc_macros::cl_info_entrypoint;
 use std::cmp::min;
 use std::ffi::c_char;
 use std::ffi::CStr;
-use std::mem::size_of;
 use std::ptr;
 
 const SPIRV_SUPPORT_STRING: &CStr =
@@ -28,7 +30,7 @@ const SPIRV_SUPPORT: [cl_name_version; 7] = [
     mk_cl_version_ext(1, 5, 0, "SPIR-V"),
     mk_cl_version_ext(1, 6, 0, "SPIR-V"),
 ];
-type ClDevIdpAccelProps = cl_device_integer_dot_product_acceleration_properties_khr;
+type ClDevIdpAccelProps = cl_device_integer_dot_product_acceleration_properties;
 
 #[cl_info_entrypoint(clGetDeviceInfo)]
 unsafe impl CLInfo<cl_device_info> for cl_device_id {
@@ -114,14 +116,14 @@ unsafe impl CLInfo<cl_device_info> for cl_device_id {
             CL_DEVICE_IMAGE3D_MAX_HEIGHT => v.write::<usize>(dev.image_3d_size()),
             CL_DEVICE_IMAGE3D_MAX_WIDTH => v.write::<usize>(dev.image_3d_size()),
             CL_DEVICE_IMAGE3D_MAX_DEPTH => v.write::<usize>(dev.image_3d_size()),
-            CL_DEVICE_INTEGER_DOT_PRODUCT_CAPABILITIES_KHR => {
-                v.write::<cl_device_integer_dot_product_capabilities_khr>(
-                    (CL_DEVICE_INTEGER_DOT_PRODUCT_INPUT_4x8BIT_PACKED_KHR
-                        | CL_DEVICE_INTEGER_DOT_PRODUCT_INPUT_4x8BIT_KHR)
+            CL_DEVICE_INTEGER_DOT_PRODUCT_CAPABILITIES => {
+                v.write::<cl_device_integer_dot_product_capabilities>(
+                    (CL_DEVICE_INTEGER_DOT_PRODUCT_INPUT_4x8BIT_PACKED
+                        | CL_DEVICE_INTEGER_DOT_PRODUCT_INPUT_4x8BIT)
                         .into(),
                 )
             }
-            CL_DEVICE_INTEGER_DOT_PRODUCT_ACCELERATION_PROPERTIES_8BIT_KHR => v
+            CL_DEVICE_INTEGER_DOT_PRODUCT_ACCELERATION_PROPERTIES_8BIT => v
                 .write::<ClDevIdpAccelProps>({
                     let pack = dev.pack_32_4x8_supported();
                     let sdot = dev.sdot_4x8_supported() && pack;
@@ -139,7 +141,7 @@ unsafe impl CLInfo<cl_device_info> for cl_device_id {
                         sudot_sat.into(),
                     )
                 }),
-            CL_DEVICE_INTEGER_DOT_PRODUCT_ACCELERATION_PROPERTIES_4x8BIT_PACKED_KHR => {
+            CL_DEVICE_INTEGER_DOT_PRODUCT_ACCELERATION_PROPERTIES_4x8BIT_PACKED => {
                 v.write::<ClDevIdpAccelProps>({
                     IdpAccelProps::new(
                         dev.sdot_4x8_supported().into(),
@@ -165,12 +167,10 @@ unsafe impl CLInfo<cl_device_info> for cl_device_id {
             CL_DEVICE_LOCAL_MEM_SIZE => v.write::<cl_ulong>(dev.local_mem_size()),
             // TODO add query for CL_LOCAL vs CL_GLOBAL
             CL_DEVICE_LOCAL_MEM_TYPE => v.write::<cl_device_local_mem_type>(CL_GLOBAL),
-            CL_DEVICE_LUID_KHR => v.write::<[cl_uchar; CL_LUID_SIZE_KHR as usize]>(
+            CL_DEVICE_LUID => v.write::<[cl_uchar; CL_LUID_SIZE as usize]>(
                 dev.screen().device_luid().unwrap_or_default(),
             ),
-            CL_DEVICE_LUID_VALID_KHR => {
-                v.write::<cl_bool>(dev.screen().device_luid().is_some().into())
-            }
+            CL_DEVICE_LUID_VALID => v.write::<cl_bool>(dev.screen().device_luid().is_some().into()),
             CL_DEVICE_MAX_CLOCK_FREQUENCY => v.write::<cl_uint>(dev.max_clock_freq()),
             CL_DEVICE_MAX_COMPUTE_UNITS => v.write::<cl_uint>(dev.max_compute_units()),
             // TODO atm implemented as mem_const
@@ -195,11 +195,10 @@ unsafe impl CLInfo<cl_device_info> for cl_device_id {
             }),
             CL_DEVICE_MAX_SAMPLERS => v.write::<cl_uint>(dev.max_samplers()),
             CL_DEVICE_MAX_WORK_GROUP_SIZE => v.write::<usize>(dev.max_threads_per_block()),
+            CL_DEVICE_MAX_WORK_GROUP_SIZES => v.write::<&[usize]>(&dev.max_block_sizes()),
             CL_DEVICE_MAX_WORK_ITEM_DIMENSIONS => v.write::<cl_uint>(dev.max_grid_dimensions()),
-            CL_DEVICE_MAX_WORK_ITEM_SIZES => v.write::<&[usize]>(&dev.max_block_sizes()),
             CL_DEVICE_MAX_WRITE_IMAGE_ARGS => v.write::<cl_uint>(dev.caps.max_write_images),
-            // TODO proper retrival from devices
-            CL_DEVICE_MEM_BASE_ADDR_ALIGN => v.write::<cl_uint>(0x1000),
+            CL_DEVICE_MEM_BASE_ADDR_ALIGN => v.write::<cl_uint>(dev.mem_base_addr_align_bits()),
             CL_DEVICE_MIN_DATA_TYPE_ALIGN_SIZE => {
                 v.write::<cl_uint>(16 * size_of::<cl_ulong>() as cl_uint)
             }
@@ -211,7 +210,7 @@ unsafe impl CLInfo<cl_device_info> for cl_device_id {
             CL_DEVICE_NATIVE_VECTOR_WIDTH_INT => v.write::<cl_uint>(1),
             CL_DEVICE_NATIVE_VECTOR_WIDTH_LONG => v.write::<cl_uint>(1),
             CL_DEVICE_NATIVE_VECTOR_WIDTH_SHORT => v.write::<cl_uint>(1),
-            CL_DEVICE_NODE_MASK_KHR => {
+            CL_DEVICE_NODE_MASK => {
                 v.write::<cl_uint>(dev.screen().device_node_mask().unwrap_or_default())
             }
             CL_DEVICE_NON_UNIFORM_WORK_GROUP_SUPPORT => v.write::<bool>(false),
@@ -271,6 +270,23 @@ unsafe impl CLInfo<cl_device_info> for cl_device_id {
                 (CL_QUEUE_PROFILING_ENABLE | CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE).into(),
             ),
             CL_DEVICE_REFERENCE_COUNT => v.write::<cl_uint>(1),
+            CL_DEVICE_SEMAPHORE_EXPORT_HANDLE_TYPES_KHR
+                if dev.are_external_semaphores_supported() =>
+            {
+                v.write::<&[cl_external_semaphore_handle_type_khr]>(&[
+                    CL_SEMAPHORE_HANDLE_SYNC_FD_KHR,
+                ])
+            }
+            CL_DEVICE_SEMAPHORE_IMPORT_HANDLE_TYPES_KHR
+                if dev.are_external_semaphores_supported() =>
+            {
+                v.write::<&[cl_external_semaphore_handle_type_khr]>(&[
+                    CL_SEMAPHORE_HANDLE_SYNC_FD_KHR,
+                ])
+            }
+            CL_DEVICE_SEMAPHORE_TYPES_KHR if dev.are_semaphores_supported() => {
+                v.write::<&[cl_semaphore_type_khr]>(&[CL_SEMAPHORE_TYPE_BINARY_KHR])
+            }
             CL_DEVICE_SHARED_SYSTEM_MEM_CAPABILITIES_INTEL => {
                 v.write::<cl_device_unified_shared_memory_capabilities_intel>(0)
             }
@@ -280,15 +296,15 @@ unsafe impl CLInfo<cl_device_info> for cl_device_id {
             CL_DEVICE_SINGLE_FP_CONFIG => v.write::<cl_device_fp_config>(
                 (CL_FP_ROUND_TO_NEAREST | CL_FP_INF_NAN) as cl_device_fp_config,
             ),
-            CL_DEVICE_SPIRV_CAPABILITIES_KHR => {
+            CL_DEVICE_SPIRV_CAPABILITIES => {
                 v.write_iter::<cl_uint>(dev.spirv_caps_vec.iter().map(|&cap| cap as _))
             }
-            CL_DEVICE_SPIRV_EXTENDED_INSTRUCTION_SETS_KHR => {
+            CL_DEVICE_SPIRV_EXTENDED_INSTRUCTION_SETS => {
                 // use static memory as we hand out pointers to the values here.
                 static instr_sets: [&CStr; 1] = [c"OpenCL.std"];
                 v.write_iter::<*const c_char>(instr_sets.iter().map(|str| str.as_ptr()))
             }
-            CL_DEVICE_SPIRV_EXTENSIONS_KHR => {
+            CL_DEVICE_SPIRV_EXTENSIONS => {
                 v.write_iter::<*const c_char>(dev.spirv_extensions.iter().map(|str| str.as_ptr()))
             }
             CL_DEVICE_SUB_GROUP_INDEPENDENT_FORWARD_PROGRESS => v.write::<bool>(false),
@@ -317,13 +333,13 @@ unsafe impl CLInfo<cl_device_info> for cl_device_id {
                 // OpenCL device.
                 v.write::<cl_device_type>((dev.device_type & !CL_DEVICE_TYPE_DEFAULT).into())
             }
-            CL_DEVICE_UUID_KHR => v.write::<[cl_uchar; CL_UUID_SIZE_KHR as usize]>(
+            CL_DEVICE_UUID => v.write::<[cl_uchar; CL_UUID_SIZE as usize]>(
                 dev.screen().device_uuid().unwrap_or_default(),
             ),
             CL_DEVICE_VENDOR => v.write::<&CStr>(dev.screen().device_vendor()),
             CL_DEVICE_VENDOR_ID => v.write::<cl_uint>(dev.vendor_id()),
             CL_DEVICE_VERSION => v.write::<&str>(&format!("OpenCL {} ", dev.cl_version.api_str())),
-            CL_DRIVER_UUID_KHR => v.write::<[cl_char; CL_UUID_SIZE_KHR as usize]>(
+            CL_DRIVER_UUID => v.write::<[cl_char; CL_UUID_SIZE as usize]>(
                 dev.screen().driver_uuid().unwrap_or_default(),
             ),
             CL_DRIVER_VERSION => v.write::<&CStr>(unsafe { CStr::from_ptr(mesa_version_string()) }),
@@ -391,12 +407,14 @@ fn get_device_ids(
 }
 
 #[cl_entrypoint(clRetainDevice)]
-fn retain_device(_device: cl_device_id) -> CLResult<()> {
+fn retain_device(device: cl_device_id) -> CLResult<()> {
+    let _ = Device::ref_from_raw(device)?;
     Ok(())
 }
 
 #[cl_entrypoint(clReleaseDevice)]
-fn release_device(_device: cl_device_id) -> CLResult<()> {
+fn release_device(device: cl_device_id) -> CLResult<()> {
+    let _ = Device::ref_from_raw(device)?;
     Ok(())
 }
 

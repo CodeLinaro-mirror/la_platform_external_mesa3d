@@ -93,6 +93,8 @@ d3d12_resource_destroy(struct pipe_screen *pscreen,
       util_range_destroy(&resource->valid_buffer_range);
    if (resource->bo)
       d3d12_bo_unreference(resource->bo);
+   if (resource->logicop_texture)
+      pipe_resource_reference(&resource->logicop_texture, NULL);
    FREE(resource);
 }
 
@@ -104,12 +106,13 @@ resource_is_busy(struct d3d12_context *ctx,
    if (d3d12_batch_has_references(d3d12_current_batch(ctx), res->bo, want_to_write))
       return true;
 
-   bool busy = false;
-   d3d12_foreach_submitted_batch(ctx, batch) {
-      if (!d3d12_reset_batch(ctx, batch, 0))
-         busy |= d3d12_batch_has_references(batch, res->bo, want_to_write);
-   }
-   return busy;
+   d3d12_foreach_submitted_batch(ctx, batch)
+      d3d12_reset_batch(ctx, batch, 0);
+
+   uint64_t offset;
+   struct d3d12_bo *base = d3d12_bo_get_base(res->bo, &offset);
+   struct d3d12_screen *screen = d3d12_screen(ctx->base.screen);
+   return base->last_used_fence > screen->fence->GetCompletedValue();
 }
 
 void
@@ -119,12 +122,19 @@ d3d12_resource_wait_idle(struct d3d12_context *ctx,
 {
    if (d3d12_batch_has_references(d3d12_current_batch(ctx), res->bo, want_to_write)) {
       d3d12_flush_cmdlist_and_wait(ctx);
-   } else {
-      d3d12_foreach_submitted_batch(ctx, batch) {
-         if (d3d12_batch_has_references(batch, res->bo, want_to_write))
-            d3d12_reset_batch(ctx, batch, OS_TIMEOUT_INFINITE);
-      }
+      return;
    }
+
+   uint64_t offset;
+   struct d3d12_bo *base = d3d12_bo_get_base(res->bo, &offset);
+   struct d3d12_screen *screen = d3d12_screen(ctx->base.screen);
+   uint64_t target = base->last_used_fence;
+   if (target > screen->fence->GetCompletedValue())
+      screen->fence->SetEventOnCompletion(target, nullptr);
+
+   d3d12_foreach_submitted_batch(ctx, batch)
+      d3d12_reset_batch(ctx, batch, 0);
+   d3d12_screen_reclaim_completed(screen);
 }
 
 void
@@ -252,6 +262,10 @@ init_texture(struct d3d12_screen *screen,
    if (templ->bind & PIPE_BIND_RENDER_TARGET)
       desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
 
+   // This is expected from D3D11 openers for D3D12 created shareable resources
+   if (templ->bind & PIPE_BIND_SHARED)
+      desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+
    if (templ->bind & PIPE_BIND_DEPTH_STENCIL) {
       desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
 
@@ -307,6 +321,7 @@ init_texture(struct d3d12_screen *screen,
 
    HRESULT hres = E_FAIL;
    enum d3d12_residency_status init_residency;
+   do {
 #ifndef _GAMING_XBOX
 
    if (heap && screen->max_feature_level == D3D_FEATURE_LEVEL_1_0_GENERIC) {
@@ -352,6 +367,9 @@ init_texture(struct d3d12_screen *screen,
             D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT : D3D12_HEAP_FLAG_NONE;
          init_residency = screen->support_create_not_resident ? d3d12_evicted : d3d12_resident;
 
+         if (templ->bind & PIPE_BIND_SHARED)
+            heap_flags |= D3D12_HEAP_FLAG_SHARED;
+
          hres = screen->dev10->CreateCommittedResource3(&heap_pris,
                                                         heap_flags,
                                                         &desc1,
@@ -380,6 +398,9 @@ init_texture(struct d3d12_screen *screen,
             D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT : D3D12_HEAP_FLAG_NONE;
          init_residency = screen->support_create_not_resident ? d3d12_evicted : d3d12_resident;
 
+         if (templ->bind & PIPE_BIND_SHARED)
+            heap_flags |= D3D12_HEAP_FLAG_SHARED;
+
          hres = screen->dev->CreateCommittedResource(&heap_pris,
                                                      heap_flags,
                                                      &desc,
@@ -388,6 +409,7 @@ init_texture(struct d3d12_screen *screen,
                                                      IID_PPV_ARGS(&d3d12_res));
       }
    }
+   } while (hres == E_OUTOFMEMORY && d3d12_screen_reclaim_one(screen));
 
    if (FAILED(hres))
       return false;
@@ -505,7 +527,8 @@ d3d12_resource_create_or_place(struct d3d12_screen *screen,
    init_valid_range(res);
    threaded_resource_init(&res->base.b,
       templ->usage == PIPE_USAGE_DEFAULT &&
-      templ->target == PIPE_BUFFER);
+      templ->target == PIPE_BUFFER &&
+      templ->width0 < 0x1000);
 
    memset(&res->bind_counts, 0, sizeof(d3d12_resource::bind_counts));
 
@@ -576,7 +599,7 @@ d3d12_resource_from_handle(struct pipe_screen *pscreen,
 
          if (FAILED(hr)) {
             debug_printf("d3d12: Error %x - Couldn't export incoming resource com_obj "
-                         "(%p) via shared NT handle.\n", hr, handle->com_obj);
+                         "(%p) via shared NT handle.\n", (unsigned)hr, handle->com_obj);
             return NULL;
          }
       }
@@ -596,11 +619,18 @@ d3d12_resource_from_handle(struct pipe_screen *pscreen,
    if (res->bo) {
       d3d12_res = res->bo->res;
    } else if (handle->type == WINSYS_HANDLE_TYPE_D3D12_RES) {
+#ifdef _GAMING_XBOX
       if (handle->modifier == 1) {
          d3d12_heap = (ID3D12Heap *) handle->com_obj;
       } else {
          d3d12_res = (ID3D12Resource *) handle->com_obj;
       }
+#else
+      IUnknown *obj = (IUnknown *) handle->com_obj;
+      (void)obj->QueryInterface(&d3d12_res);
+      (void)obj->QueryInterface(&d3d12_heap);
+      obj->Release();
+#endif
    } else {
       screen->dev->OpenSharedHandle(d3d_handle, IID_PPV_ARGS(&d3d12_res));
    }
@@ -953,13 +983,17 @@ static constexpr unsigned d3d12_max_planes = 3;
  * Get stride and offset for the given pipe resource without the need to get
  * a winsys_handle.
  */
-void
-d3d12_resource_get_info(struct pipe_screen *pscreen,
-                        struct pipe_resource *pres,
-                        unsigned *stride,
-                        unsigned *offset)
+static bool
+d3d12_resource_get_param(struct pipe_screen *pscreen,
+                         struct pipe_context *context,
+                         struct pipe_resource *pres,
+                         unsigned plane,
+                         unsigned layer,
+                         unsigned level,
+                         enum pipe_resource_param param,
+                         unsigned handle_usage,
+                         uint64_t *value)
 {
-
    struct d3d12_resource* res = d3d12_resource(pres);
    unsigned num_planes = util_format_get_num_planes(res->overall_format);
 
@@ -978,12 +1012,33 @@ d3d12_resource_get_info(struct pipe_screen *pscreen,
       &staging_res_size
    );
 
-   if(stride) {
-      *stride = strides[res->plane_slice];
-   }
+   switch (param) {
+   case PIPE_RESOURCE_PARAM_NPLANES:
+      *value = num_planes;
+      return true;
 
-   if(offset) {
-      *offset = offsets[res->plane_slice];
+   case PIPE_RESOURCE_PARAM_STRIDE:
+      *value = strides[res->plane_slice];
+      return true;
+
+   case PIPE_RESOURCE_PARAM_OFFSET:
+      *value = offsets[res->plane_slice];
+      return true;
+
+   case PIPE_RESOURCE_PARAM_LAYER_STRIDE:
+      *value = layer_strides[res->plane_slice];
+      return true;
+
+   case PIPE_RESOURCE_PARAM_DISJOINT_PLANES:
+      *value = num_planes > 1;
+      return true;
+
+   case PIPE_RESOURCE_PARAM_MODIFIER:
+   case PIPE_RESOURCE_PARAM_HANDLE_TYPE_SHARED:
+   case PIPE_RESOURCE_PARAM_HANDLE_TYPE_KMS:
+   case PIPE_RESOURCE_PARAM_HANDLE_TYPE_FD:
+   default:
+      return false;
    }
 }
 
@@ -1037,12 +1092,17 @@ d3d12_memobj_create_from_handle(struct pipe_screen *pscreen, struct winsys_handl
    }
    memobj->base.dedicated = dedicated;
 
+#ifdef _GAMING_XBOX
    obj->AddRef();
    if (handle->modifier == 1) {
       memobj->heap = (ID3D12Heap *) obj;
    } else {
       memobj->res = (ID3D12Resource *) obj;
    }
+#else
+   (void)obj->QueryInterface(&memobj->heap);
+   (void)obj->QueryInterface(&memobj->res);
+#endif
 
    obj->Release();
    if (!memobj->res && !memobj->heap) {
@@ -1090,7 +1150,9 @@ d3d12_resource_from_memobj(struct pipe_screen *pscreen,
 
    whandle.offset = static_cast<unsigned int>(offset);
    whandle.format = templ->format;
+#ifdef _GAMING_XBOX
    whandle.modifier = memobj->res ? 0 : 1;
+#endif
 
    // WINSYS_HANDLE_TYPE_D3D12_RES implies taking ownership of the reference
    ((IUnknown *)whandle.com_obj)->AddRef();
@@ -1104,7 +1166,7 @@ d3d12_screen_resource_init(struct pipe_screen *pscreen)
    pscreen->resource_from_handle = d3d12_resource_from_handle;
    pscreen->resource_get_handle = d3d12_resource_get_handle;
    pscreen->resource_destroy = d3d12_resource_destroy;
-   pscreen->resource_get_info = d3d12_resource_get_info;
+   pscreen->resource_get_param = d3d12_resource_get_param;
 
    pscreen->memobj_create_from_handle = d3d12_memobj_create_from_handle;
    pscreen->memobj_destroy = d3d12_memobj_destroy;
@@ -1166,11 +1228,11 @@ fill_buffer_location(struct d3d12_context *ctx,
       buf_loc.PlacedFootprint.Footprint.Height = res->base.b.height0;
       buf_loc.PlacedFootprint.Footprint.Depth = res->base.b.depth0;
    } else {
-      buf_loc.PlacedFootprint.Footprint.Width = ALIGN(trans->base.b.box.width,
+      buf_loc.PlacedFootprint.Footprint.Width = align(trans->base.b.box.width,
                                                       util_format_get_blockwidth(res->base.b.format));
-      buf_loc.PlacedFootprint.Footprint.Height = ALIGN(trans->base.b.box.height,
+      buf_loc.PlacedFootprint.Footprint.Height = align(trans->base.b.box.height,
                                                        util_format_get_blockheight(res->base.b.format));
-      buf_loc.PlacedFootprint.Footprint.Depth = ALIGN(depth,
+      buf_loc.PlacedFootprint.Footprint.Depth = align(depth,
                                                       util_format_get_blockdepth(res->base.b.format));
    }
 
@@ -1734,9 +1796,15 @@ d3d12_transfer_map(struct pipe_context *pctx,
    if (usage & PIPE_MAP_DIRECTLY || !res->bo)
       return NULL;
 
-   slab_child_pool* transfer_pool = (usage & TC_TRANSFER_MAP_THREADED_UNSYNC) ?
-      &ctx->transfer_pool_unsync : &ctx->transfer_pool;
-   struct d3d12_transfer *trans = (struct d3d12_transfer *)slab_zalloc(transfer_pool);
+   slab_child_pool* transfer_pool = NULL;
+   struct d3d12_transfer *trans;
+   if (usage & PIPE_MAP_THREAD_SAFE) {
+      trans = (struct d3d12_transfer *)CALLOC_STRUCT(d3d12_transfer);
+   } else {
+      transfer_pool = (usage & TC_TRANSFER_MAP_THREADED_UNSYNC) ?
+         &ctx->transfer_pool_unsync : &ctx->transfer_pool;
+      trans = (struct d3d12_transfer *)slab_zalloc(transfer_pool);
+   }
    struct pipe_transfer *ptrans = &trans->base.b;
    if (!trans)
       return NULL;
@@ -1762,7 +1830,10 @@ d3d12_transfer_map(struct pipe_context *pctx,
 
       range = linear_range(box, ptrans->stride, ptrans->layer_stride);
       if (!synchronize(ctx, res, usage, &range)) {
-         slab_free(transfer_pool, trans);
+         if (usage & PIPE_MAP_THREAD_SAFE)
+            FREE(trans);
+         else
+            slab_free(transfer_pool, trans);
          return NULL;
       }
       ptr = d3d12_bo_map(res->bo, &range);
@@ -1886,7 +1957,10 @@ d3d12_transfer_map(struct pipe_context *pctx,
                                               staging_usage,
                                               staging_res_size);
       if (!trans->staging_res) {
-         slab_free(transfer_pool, trans);
+         if (usage & PIPE_MAP_THREAD_SAFE)
+            FREE(trans);
+         else
+            slab_free(transfer_pool, trans);
          return NULL;
       }
 
@@ -2014,7 +2088,15 @@ d3d12_transfer_unmap(struct pipe_context *pctx,
    }
 
    pipe_resource_reference(&ptrans->resource, NULL);
-   slab_free(&d3d12_context(pctx)->transfer_pool, ptrans);
+   if (ptrans->usage & PIPE_MAP_THREAD_SAFE) {
+      FREE(ptrans);
+   } else {
+      /* transfer_unmap is always called from the driver thread, so we use
+       * transfer_pool, not transfer_pool_unsync.  Freeing an object into a
+       * different pool is allowed, however.
+       */
+      slab_free(&d3d12_context(pctx)->transfer_pool, ptrans);
+   }
 }
 
 void
@@ -2028,4 +2110,43 @@ d3d12_context_resource_init(struct pipe_context *pctx)
    pctx->transfer_flush_region = u_default_transfer_flush_region;
    pctx->buffer_subdata = u_default_buffer_subdata;
    pctx->texture_subdata = u_default_texture_subdata;
+}
+
+static void
+d3d12_resource_init_logicop_texture(const void *data)
+{
+   struct d3d12_resource *res = (struct d3d12_resource *)data;
+   struct pipe_resource templ = {};
+   struct pipe_resource *src = &res->base.b;
+
+   templ.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   templ.width0 = src->width0;
+   templ.height0 = src->height0;
+   templ.depth0 = src->depth0;
+   templ.array_size = src->array_size;
+   templ.nr_samples = src->nr_samples;
+   templ.nr_storage_samples = src->nr_storage_samples;
+   templ.usage = PIPE_USAGE_STAGING;
+   templ.bind = src->bind;
+   templ.target = src->target;
+
+   res->logicop_texture = src->screen->resource_create(src->screen, &templ);
+}
+
+struct pipe_resource *
+d3d12_resource_get_logicop_texture(struct d3d12_resource *res)
+{
+   switch (res->dxgi_format) {
+   case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+   case DXGI_FORMAT_B8G8R8A8_UNORM:
+   case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+   case DXGI_FORMAT_B8G8R8X8_UNORM:
+   case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+   case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+      break;
+   default:
+      return &res->base.b;
+   }
+   util_call_once_data(&res->logicop_texture_init_flag, d3d12_resource_init_logicop_texture, res);
+   return res->logicop_texture;
 }

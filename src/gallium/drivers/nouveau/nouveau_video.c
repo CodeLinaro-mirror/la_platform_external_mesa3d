@@ -20,7 +20,6 @@
  * OTHER DEALINGS IN THE SOFTWARE.
  */
 
-#include "vl/vl_decoder.h"
 #include "vl/vl_video_buffer.h"
 
 #include "nouveau_screen.h"
@@ -514,11 +513,11 @@ nouveau_create_decoder(struct pipe_context *context,
                                             templ->entrypoint == PIPE_VIDEO_ENTRYPOINT_IDCT ? "IDCT" : "MC");
 
    if (u_reduce_video_profile(templ->profile) != PIPE_VIDEO_FORMAT_MPEG12)
-      goto vl;
+      return NULL;
    if (screen->device->chipset >= 0x98 && screen->device->chipset != 0xa0)
-      goto vl;
+      return NULL;
    if (screen->device->chipset < 0x40)
-      goto vl;
+      return NULL;
 
    dec = CALLOC_STRUCT(nouveau_decoder);
    if (!dec)
@@ -633,10 +632,6 @@ nouveau_create_decoder(struct pipe_context *context,
 fail:
    nouveau_decoder_destroy(&dec->base);
    return NULL;
-
-vl:
-   debug_printf("Using g3dvl renderer\n");
-   return vl_create_decoder(context, templ);
 }
 
 static void
@@ -837,21 +832,11 @@ nouveau_screen_get_video_param(struct pipe_screen *pscreen,
    case PIPE_VIDEO_CAP_SUPPORTED:
       return entrypoint >= PIPE_VIDEO_ENTRYPOINT_IDCT &&
          u_reduce_video_profile(profile) == PIPE_VIDEO_FORMAT_MPEG12;
-   case PIPE_VIDEO_CAP_NPOT_TEXTURES:
-      return 1;
    case PIPE_VIDEO_CAP_MAX_WIDTH:
    case PIPE_VIDEO_CAP_MAX_HEIGHT:
       return vl_video_buffer_max_size(pscreen);
-   case PIPE_VIDEO_CAP_PREFERRED_FORMAT:
-      return PIPE_FORMAT_NV12;
-   case PIPE_VIDEO_CAP_PREFERS_INTERLACED:
-      return false;
-   case PIPE_VIDEO_CAP_SUPPORTS_INTERLACED:
-      return false;
    case PIPE_VIDEO_CAP_SUPPORTS_PROGRESSIVE:
       return true;
-   case PIPE_VIDEO_CAP_MAX_LEVEL:
-      return vl_level_supported(pscreen, profile);
    default:
       debug_printf("unknown video param: %d\n", param);
       return 0;

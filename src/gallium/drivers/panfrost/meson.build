@@ -23,13 +23,12 @@ files_panfrost = files(
   'pan_mempool.c',
   'pan_mempool.h',
   'pan_nir_remove_fragcolor_stores.c',
+  'pan_nir_lower_pls.c',
   'pan_nir_lower_sysvals.c',
   'pan_nir_lower_res_indices.c',
 )
 
 panfrost_includes = [
-  inc_mapi,
-  inc_mesa,
   inc_gallium,
   inc_gallium_aux,
   inc_include,
@@ -42,7 +41,7 @@ compile_args_panfrost = [
   '-Wno-pointer-arith'
 ]
 
-panfrost_versions = ['4', '5', '6', '7', '9', '10', '12', '13']
+panfrost_versions = ['4', '5', '6', '7', '9', '10', '12', '13', '14']
 libpanfrost_versions = []
 
 foreach ver : panfrost_versions
@@ -55,7 +54,7 @@ foreach ver : panfrost_versions
   ]
   if ver in ['4', '5', '6', '7', '9']
     files_panfrost_vx += ['pan_jm.c']
-  elif ver in ['10', '12', '13']
+  elif ver in ['10', '12', '13', '14']
     files_panfrost_vx += ['pan_csf.c']
   endif
   libpanfrost_versions += static_library(
@@ -85,5 +84,5 @@ libpanfrost = static_library(
 
 driver_panfrost = declare_dependency(
   compile_args : compile_args_panfrost,
-  link_with : [libpanfrost, libpanfrostwinsys, libpanfrost_shared, libpanfrost_midgard, libpanfrost_bifrost, libpanfrost_decode, libpanfrost_lib],
+  link_with : [libpanfrost, libpanfrostwinsys, libpanfrost_shared, libpanfrost_compiler, libpanfrost_decode, libpanfrost_lib],
 )

@@ -416,6 +416,7 @@ struct v3d_key {
         bool robust_uniform_access;
         bool robust_storage_access;
         bool robust_image_access;
+        bool robust_image_access_2;
 };
 
 struct v3d_fs_key {
@@ -429,11 +430,17 @@ struct v3d_fs_key {
         bool sample_alpha_to_one;
         bool can_earlyz_with_discard;
         bool software_blend;
+        bool ignore_sample_mask;
         /* Mask of which color render targets are present. */
         uint8_t cbufs;
         uint8_t swap_color_rb;
         /* Mask of which render targets need to be written as 32-bit floats */
         uint8_t f32_color_rb;
+        /* Mask of which render targets need to be written as 16-bit unorms or snorms */
+        uint8_t norm_16;
+        /* Mask of which render targets need to be written as snorms. */
+        uint8_t snorm;
+
         uint8_t ucp_enables;
 
         /* Color format information per render target. Only set when logic
@@ -826,7 +833,7 @@ struct v3d_compile {
         struct qreg start_msf;
 
         /* If the shader uses subgroup functionality */
-        bool has_subgroups;
+        bool can_use_supergroups;
 
         uint8_t vattr_sizes[V3D_MAX_VS_INPUTS / 4];
         uint32_t vpm_output_size;
@@ -1091,7 +1098,7 @@ struct v3d_compute_prog_data {
         uint32_t shared_size;
         uint16_t local_size[3];
         /* If the shader uses subgroup functionality */
-        bool has_subgroups;
+        bool can_use_supergroups;
 };
 
 struct vpm_config {
@@ -1138,7 +1145,7 @@ uint64_t *v3d_compile(const struct v3d_compiler *compiler,
                       int program_id, int variant_id,
                       uint32_t *final_assembly_size);
 
-uint32_t v3d_prog_data_size(gl_shader_stage stage);
+uint32_t v3d_prog_data_size(mesa_shader_stage stage);
 void v3d_nir_to_vir(struct v3d_compile *c);
 
 void vir_compile_destroy(struct v3d_compile *c);
@@ -1197,9 +1204,10 @@ void ntq_add_pending_tmu_flush(struct v3d_compile *c, nir_def *def,
 void ntq_flush_tmu(struct v3d_compile *c);
 void vir_emit_thrsw(struct v3d_compile *c);
 
-void vir_dump(struct v3d_compile *c);
-void vir_dump_inst(struct v3d_compile *c, struct qinst *inst);
-void vir_dump_uniform(enum quniform_contents contents, uint32_t data);
+void vir_dumpi(struct v3d_compile *c);
+void vir_dumpe(struct v3d_compile *c);
+char *vir_dump_inst(struct v3d_compile *c, struct qinst *inst);
+char *vir_dump_uniform(enum quniform_contents contents, uint32_t data);
 
 void vir_validate(struct v3d_compile *c);
 
@@ -1213,6 +1221,8 @@ bool vir_opt_redundant_flags(struct v3d_compile *c);
 bool vir_opt_small_immediates(struct v3d_compile *c);
 bool vir_opt_vpm(struct v3d_compile *c);
 bool vir_opt_constant_alu(struct v3d_compile *c);
+bool vir_opt_alu(struct v3d_compile *c);
+bool vir_opt_redundant_setnnmode(struct v3d_compile *c);
 bool v3d_nir_lower_io(nir_shader *s, struct v3d_compile *c);
 bool v3d_nir_lower_line_smooth(nir_shader *shader);
 bool v3d_nir_lower_logic_ops(nir_shader *s, struct v3d_compile *c);
@@ -1455,6 +1465,7 @@ VIR_A_ALU1(CLZ)
 VIR_A_ALU1(UTOF)
 
 VIR_M_ALU2(UMUL24)
+VIR_M_ALU2(UMUL24_RTOP0)
 VIR_M_ALU2(FMUL)
 VIR_M_ALU2(SMUL24)
 VIR_M_NODST_2(MULTOP)
@@ -1488,8 +1499,20 @@ VIR_M_ALU1(FTOSNORM16)
 VIR_M_ALU1(VFTOUNORM8)
 VIR_M_ALU1(VFTOSNORM8)
 
+VIR_M_ALU1(FUNPACKUNORMLO)
+VIR_M_ALU1(FUNPACKUNORMHI)
+VIR_M_ALU1(FUNPACKSNORMLO)
+VIR_M_ALU1(FUNPACKSNORMHI)
+
 VIR_M_ALU1(VFTOUNORM10LO)
 VIR_M_ALU1(VFTOUNORM10HI)
+
+/* V3D 7.1 v8dot and its signedness configuration */
+VIR_M_ALU2(V8DOT)
+VIR_A_NODST_0(SETNNMODE_UU)
+VIR_A_NODST_0(SETNNMODE_SU)
+VIR_A_NODST_0(SETNNMODE_US)
+VIR_A_NODST_0(SETNNMODE_SS)
 
 static inline struct qinst *
 vir_MOV_cond(struct v3d_compile *c, enum v3d_qpu_cond cond,
@@ -1621,5 +1644,14 @@ v3d_double_buffer_score_ok(struct v3d_double_buffer_score *score)
 #define vir_for_each_inst_inorder_safe(inst, c)                         \
         vir_for_each_block(_block, c)                                   \
                 vir_for_each_inst_safe(inst, _block)
+
+#define LOG_INST_OPT(_message, _c, _inst)                                 \
+        for (char *before_inst = debug ? vir_dump_inst(_c, _inst) : NULL, \
+                  *_once = (char *)1;                                     \
+             _once;                                                       \
+             _once = debug ? (mesa_logd(_message ": \"%s\" to \"%s\"",    \
+                                        before_inst,                      \
+                                        vir_dump_inst(_c, _inst)), NULL)  \
+                           : NULL)
 
 #endif /* V3D_COMPILER_H */

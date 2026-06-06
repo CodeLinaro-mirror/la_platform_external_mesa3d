@@ -9,7 +9,8 @@
 #include "ir3_shader.h"
 
 static bool
-is_safe_conv(struct ir3_instruction *instr, type_t src_type, opc_t *src_opc)
+is_safe_conv(struct ir3_instruction *instr, type_t src_type, opc_t *src_opc,
+             struct ir3_instruction *src_instr)
 {
    if (instr->opc != OPC_MOV)
       return false;
@@ -66,6 +67,12 @@ is_safe_conv(struct ir3_instruction *instr, type_t src_type, opc_t *src_opc)
    if (type_size(instr->cat1.dst_type) < type_size(instr->cat1.src_type))
       return true;
 
+   /* Don't swap opcodes when the result is saturated as signed and unsigned
+    * saturation give different results.
+    */
+   if (src_instr->flags & IR3_INSTR_SAT)
+      return false;
+
    /* Try swapping the opcode: */
    bool can_swap = true;
    *src_opc = ir3_try_swap_signedness(*src_opc, &can_swap);
@@ -79,7 +86,7 @@ all_uses_safe_conv(struct ir3_instruction *conv_src, type_t src_type)
    bool first = true;
    foreach_ssa_use (use, conv_src) {
       opc_t new_opc = opc;
-      if (!is_safe_conv(use, src_type, &new_opc))
+      if (!is_safe_conv(use, src_type, &new_opc, conv_src))
          return false;
       /* Check if multiple uses have conflicting requirements on the opcode.
        */
@@ -125,7 +132,7 @@ all_uses_same_cov(struct ir3_instruction *movs)
  * shifts the use to a simple mov.
  */
 static void
-rewrite_src_uses(struct ir3_instruction *src)
+rewrite_src_uses(struct ir3_instruction *src, type_t src_type)
 {
    foreach_ssa_use (use, src) {
       assert(use->opc == OPC_MOV);
@@ -136,7 +143,7 @@ rewrite_src_uses(struct ir3_instruction *src)
          use->srcs[0]->flags &= ~IR3_REG_HALF;
       }
 
-      use->cat1.src_type = use->cat1.dst_type;
+      use->cat1.src_type = src_type;
    }
 }
 
@@ -192,7 +199,7 @@ try_conversion_folding(struct ir3_instruction *conv,
       /* Don't fold in a conversion to a half register on gens where that is
        * broken.
        */
-      if (compiler->mov_half_shared_quirk &&
+      if (compiler->info->props.mov_half_shared_quirk &&
           (conv->dsts[0]->flags & IR3_REG_HALF)) {
          return false;
       }
@@ -208,7 +215,7 @@ try_conversion_folding(struct ir3_instruction *conv,
    }
 
    ir3_set_dst_type(src, is_half(conv));
-   rewrite_src_uses(src);
+   rewrite_src_uses(src, conv->cat1.dst_type);
 
    return true;
 }

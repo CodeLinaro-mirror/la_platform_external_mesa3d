@@ -26,6 +26,7 @@
 #include <stdbool.h>
 
 #include "vulkan/vulkan_core.h"
+#include "vulkan/vk_android_native_buffer.h"
 
 #include "util/detect_os.h"
 
@@ -37,7 +38,7 @@ struct u_gralloc;
 struct vk_device;
 struct vk_image;
 
-#if DETECT_OS_ANDROID
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
 
 struct u_gralloc *vk_android_get_ugralloc(void);
 
@@ -46,10 +47,20 @@ VkResult vk_android_import_anb(struct vk_device *device,
                                const VkAllocationCallbacks *alloc,
                                struct vk_image *image);
 
+VkResult vk_android_import_anb_memory(struct vk_device *device,
+                                      struct vk_image *image,
+                                      const VkNativeBufferANDROID *anb,
+                                      const VkAllocationCallbacks *alloc);
+
 VkResult vk_android_get_anb_layout(
    const VkImageCreateInfo *pCreateInfo,
    VkImageDrmFormatModifierExplicitCreateInfoEXT *out,
    VkSubresourceLayout *out_layouts, int max_planes);
+
+VkResult vk_android_init_deferred_image(struct vk_device *device,
+                                        struct vk_image *image,
+                                        const VkImageCreateInfo *pCreateInfo,
+                                        const VkAllocationCallbacks *pAllocator);
 
 #else
 
@@ -77,9 +88,18 @@ vk_android_get_anb_layout(
    return VK_ERROR_FEATURE_NOT_PRESENT;
 }
 
+static inline VkResult
+vk_android_init_deferred_image(struct vk_device *device,
+                               struct vk_image *image,
+                               const VkImageCreateInfo *pCreateInfo,
+                               const VkAllocationCallbacks *pAllocator)
+{
+   return VK_ERROR_FEATURE_NOT_PRESENT;
+}
+
 #endif
 
-#if DETECT_OS_ANDROID && ANDROID_API_LEVEL >= 26
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
 
 struct AHardwareBuffer;
 
@@ -110,7 +130,10 @@ void vk_android_get_ahb_buffer_properties(
    const VkPhysicalDeviceExternalBufferInfo *info,
    VkExternalBufferProperties *props);
 
-#else /* DETECT_OS_ANDROID && ANDROID_API_LEVEL >= 26 */
+bool vk_android_rp_attachment_has_external_format(
+   const VkAttachmentDescription2 *desc);
+
+#else /* defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26 */
 
 static inline uint64_t
 vk_android_get_front_buffer_usage(void)
@@ -167,6 +190,13 @@ vk_android_get_ahb_buffer_properties(
    const VkPhysicalDeviceExternalBufferInfo *info,
    VkExternalBufferProperties *props)
 {
+}
+
+static bool
+vk_android_rp_attachment_has_external_format(
+   const VkAttachmentDescription2 *desc)
+{
+   return false;
 }
 
 #endif /* ANDROID_API_LEVEL >= 26 */

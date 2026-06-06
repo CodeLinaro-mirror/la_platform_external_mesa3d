@@ -39,166 +39,6 @@ cl_type_size_align(const struct glsl_type *type, unsigned *size,
    *align = glsl_get_cl_alignment(type);
 }
 
-static nir_def *
-load_comps_to_vec(nir_builder *b, unsigned src_bit_size,
-                  nir_def **src_comps, unsigned num_src_comps,
-                  unsigned dst_bit_size)
-{
-   if (src_bit_size == dst_bit_size)
-      return nir_vec(b, src_comps, num_src_comps);
-   else if (src_bit_size > dst_bit_size)
-      return nir_extract_bits(b, src_comps, num_src_comps, 0, src_bit_size * num_src_comps / dst_bit_size, dst_bit_size);
-
-   unsigned num_dst_comps = DIV_ROUND_UP(num_src_comps * src_bit_size, dst_bit_size);
-   unsigned comps_per_dst = dst_bit_size / src_bit_size;
-   nir_def *dst_comps[4];
-
-   for (unsigned i = 0; i < num_dst_comps; i++) {
-      unsigned src_offs = i * comps_per_dst;
-
-      dst_comps[i] = nir_u2uN(b, src_comps[src_offs], dst_bit_size);
-      for (unsigned j = 1; j < comps_per_dst && src_offs + j < num_src_comps; j++) {
-         nir_def *tmp = nir_ishl_imm(b, nir_u2uN(b, src_comps[src_offs + j], dst_bit_size),
-                                         j * src_bit_size);
-         dst_comps[i] = nir_ior(b, dst_comps[i], tmp);
-      }
-   }
-
-   return nir_vec(b, dst_comps, num_dst_comps);
-}
-
-static bool
-lower_32b_offset_load(nir_builder *b, nir_intrinsic_instr *intr, nir_variable *var)
-{
-   unsigned bit_size = intr->def.bit_size;
-   unsigned num_components = intr->def.num_components;
-   unsigned num_bits = num_components * bit_size;
-
-   b->cursor = nir_before_instr(&intr->instr);
-
-   nir_def *offset = intr->src[0].ssa;
-   if (intr->intrinsic == nir_intrinsic_load_shared)
-      offset = nir_iadd_imm(b, offset, nir_intrinsic_base(intr));
-   else
-      offset = nir_u2u32(b, offset);
-   nir_def *index = nir_ushr_imm(b, offset, 2);
-   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
-   nir_def *comps_32bit[NIR_MAX_VEC_COMPONENTS * 2];
-
-   /* We need to split loads in 32-bit accesses because the buffer
-    * is an i32 array and DXIL does not support type casts.
-    */
-   unsigned num_32bit_comps = DIV_ROUND_UP(num_bits, 32);
-   for (unsigned i = 0; i < num_32bit_comps; i++)
-      comps_32bit[i] = nir_load_array_var(b, var, nir_iadd_imm(b, index, i));
-   unsigned num_comps_per_pass = MIN2(num_32bit_comps, 4);
-
-   for (unsigned i = 0; i < num_32bit_comps; i += num_comps_per_pass) {
-      unsigned num_vec32_comps = MIN2(num_32bit_comps - i, 4);
-      unsigned num_dest_comps = num_vec32_comps * 32 / bit_size;
-      nir_def *vec32 = nir_vec(b, &comps_32bit[i], num_vec32_comps);
-
-      /* If we have 16 bits or less to load we need to adjust the u32 value so
-       * we can always extract the LSB.
-       */
-      if (num_bits <= 16) {
-         nir_def *shift =
-            nir_imul_imm(b, nir_iand_imm(b, offset, 3), 8);
-         vec32 = nir_ushr(b, vec32, shift);
-      }
-
-      /* And now comes the pack/unpack step to match the original type. */
-      unsigned dest_index = i * 32 / bit_size;
-      nir_def *temp_vec = nir_extract_bits(b, &vec32, 1, 0, num_dest_comps, bit_size);
-      for (unsigned comp = 0; comp < num_dest_comps; ++comp, ++dest_index)
-         comps[dest_index] = nir_channel(b, temp_vec, comp);
-   }
-
-   nir_def *result = nir_vec(b, comps, num_components);
-   nir_def_replace(&intr->def, result);
-
-   return true;
-}
-
-static void
-lower_masked_store_vec32(nir_builder *b, nir_def *offset, nir_def *index,
-                         nir_def *vec32, unsigned num_bits, nir_variable *var, unsigned alignment)
-{
-   nir_def *mask = nir_imm_int(b, (1 << num_bits) - 1);
-
-   /* If we have small alignments, we need to place them correctly in the u32 component. */
-   if (alignment <= 2) {
-      nir_def *shift =
-         nir_imul_imm(b, nir_iand_imm(b, offset, 3), 8);
-
-      vec32 = nir_ishl(b, vec32, shift);
-      mask = nir_ishl(b, mask, shift);
-   }
-
-   if (var->data.mode == nir_var_mem_shared) {
-      /* Use the dedicated masked intrinsic */
-      nir_deref_instr *deref = nir_build_deref_array(b, nir_build_deref_var(b, var), index);
-      nir_deref_atomic(b, 32, &deref->def, nir_inot(b, mask), .atomic_op = nir_atomic_op_iand);
-      nir_deref_atomic(b, 32, &deref->def, vec32, .atomic_op = nir_atomic_op_ior);
-   } else {
-      /* For scratch, since we don't need atomics, just generate the read-modify-write in NIR */
-      nir_def *load = nir_load_array_var(b, var, index);
-
-      nir_def *new_val = nir_ior(b, vec32,
-                                     nir_iand(b,
-                                              nir_inot(b, mask),
-                                              load));
-
-      nir_store_array_var(b, var, index, new_val, 1);
-   }
-}
-
-static bool
-lower_32b_offset_store(nir_builder *b, nir_intrinsic_instr *intr, nir_variable *var)
-{
-   unsigned num_components = nir_src_num_components(intr->src[0]);
-   unsigned bit_size = nir_src_bit_size(intr->src[0]);
-   unsigned num_bits = num_components * bit_size;
-
-   b->cursor = nir_before_instr(&intr->instr);
-
-   nir_def *offset = intr->src[1].ssa;
-   if (intr->intrinsic == nir_intrinsic_store_shared)
-      offset = nir_iadd_imm(b, offset, nir_intrinsic_base(intr));
-   else
-      offset = nir_u2u32(b, offset);
-   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
-
-   unsigned comp_idx = 0;
-   for (unsigned i = 0; i < num_components; i++)
-      comps[i] = nir_channel(b, intr->src[0].ssa, i);
-
-   unsigned step = MAX2(bit_size, 32);
-   for (unsigned i = 0; i < num_bits; i += step) {
-      /* For each 4byte chunk (or smaller) we generate a 32bit scalar store. */
-      unsigned substore_num_bits = MIN2(num_bits - i, step);
-      nir_def *local_offset = nir_iadd_imm(b, offset, i / 8);
-      nir_def *vec32 = load_comps_to_vec(b, bit_size, &comps[comp_idx],
-                                             substore_num_bits / bit_size, 32);
-      nir_def *index = nir_ushr_imm(b, local_offset, 2);
-
-      /* For anything less than 32bits we need to use the masked version of the
-       * intrinsic to preserve data living in the same 32bit slot. */
-      if (substore_num_bits < 32) {
-         lower_masked_store_vec32(b, local_offset, index, vec32, num_bits, var, nir_intrinsic_align(intr));
-      } else {
-         for (unsigned i = 0; i < vec32->num_components; ++i)
-            nir_store_array_var(b, var, nir_iadd_imm(b, index, i), nir_channel(b, vec32, i), 1);
-      }
-
-      comp_idx += substore_num_bits / bit_size;
-   }
-
-   nir_instr_remove(&intr->instr);
-
-   return true;
-}
-
 #define CONSTANT_LOCATION_UNVISITED 0
 #define CONSTANT_LOCATION_VALID 1
 #define CONSTANT_LOCATION_INVALID 2
@@ -359,11 +199,12 @@ flatten_var_arrays(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 static void
-flatten_constant_initializer(nir_variable *var, nir_constant *src, nir_constant ***dest, unsigned vector_elements)
+flatten_constant_initializer(nir_shader *nir, nir_constant *src, nir_constant ***dest,
+                             unsigned vector_elements)
 {
    if (src->num_elements == 0) {
       for (unsigned i = 0; i < vector_elements; ++i) {
-         nir_constant *new_scalar = rzalloc(var, nir_constant);
+         nir_constant *new_scalar = rzalloc(nir, nir_constant);
          memcpy(&new_scalar->values[0], &src->values[i], sizeof(src->values[0]));
          new_scalar->is_null_constant = src->values[i].u64 == 0;
 
@@ -372,12 +213,12 @@ flatten_constant_initializer(nir_variable *var, nir_constant *src, nir_constant 
       }
    } else {
       for (unsigned i = 0; i < src->num_elements; ++i)
-         flatten_constant_initializer(var, src->elements[i], dest, vector_elements);
+         flatten_constant_initializer(nir, src->elements[i], dest, vector_elements);
    }
 }
 
 static bool
-flatten_var_array_types(nir_variable *var)
+flatten_var_array_types(nir_shader *nir, nir_variable *var)
 {
    assert(!glsl_type_is_struct(glsl_without_array(var->type)));
    const struct glsl_type *matrix_type = glsl_without_array(var->type);
@@ -389,9 +230,9 @@ flatten_var_array_types(nir_variable *var)
                                                             glsl_get_component_slots(var->type), 0);
    var->type = flattened_type;
    if (var->constant_initializer) {
-      nir_constant **new_elements = ralloc_array(var, nir_constant *, glsl_get_length(flattened_type));
+      nir_constant **new_elements = ralloc_array(nir, nir_constant *, glsl_get_length(flattened_type));
       nir_constant **temp = new_elements;
-      flatten_constant_initializer(var, var->constant_initializer, &temp, glsl_get_vector_elements(matrix_type));
+      flatten_constant_initializer(nir, var->constant_initializer, &temp, glsl_get_vector_elements(matrix_type));
       var->constant_initializer->num_elements = glsl_get_length(flattened_type);
       var->constant_initializer->elements = new_elements;
    }
@@ -403,12 +244,12 @@ dxil_nir_flatten_var_arrays(nir_shader *shader, nir_variable_mode modes)
 {
    bool progress = false;
    nir_foreach_variable_with_modes(var, shader, modes & ~nir_var_function_temp)
-      progress |= flatten_var_array_types(var);
+      progress |= flatten_var_array_types(shader, var);
 
    if (modes & nir_var_function_temp) {
       nir_foreach_function_impl(impl, shader) {
          nir_foreach_function_temp_variable(var, impl)
-            progress |= flatten_var_array_types(var);
+            progress |= flatten_var_array_types(shader, var);
       }
    }
 
@@ -495,7 +336,7 @@ lower_deref_bit_size(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 static bool
-lower_var_bit_size_types(nir_variable *var, unsigned min_bit_size, unsigned max_bit_size)
+lower_var_bit_size_types(nir_shader *nir, nir_variable *var, unsigned min_bit_size, unsigned max_bit_size)
 {
    assert(!glsl_type_is_array_of_arrays(var->type) && !glsl_type_is_struct(var->type));
    const struct glsl_type *type = glsl_without_array(var->type);
@@ -559,8 +400,8 @@ lower_var_bit_size_types(nir_variable *var, unsigned min_bit_size, unsigned max_
       if (var->constant_initializer) {
          unsigned num_elements = var->constant_initializer->num_elements ?
             var->constant_initializer->num_elements * 2 : 2;
-         nir_constant **element_arr = ralloc_array(var, nir_constant *, num_elements);
-         nir_constant *elements = rzalloc_array(var, nir_constant, num_elements);
+         nir_constant **element_arr = ralloc_array(nir, nir_constant *, num_elements);
+         nir_constant *elements = rzalloc_array(nir, nir_constant, num_elements);
          for (unsigned i = 0; i < var->constant_initializer->num_elements; ++i) {
             element_arr[i*2] = &elements[i*2];
             element_arr[i*2+1] = &elements[i*2+1];
@@ -585,12 +426,12 @@ dxil_nir_lower_var_bit_size(nir_shader *shader, nir_variable_mode modes,
 {
    bool progress = false;
    nir_foreach_variable_with_modes(var, shader, modes & ~nir_var_function_temp)
-      progress |= lower_var_bit_size_types(var, min_bit_size, max_bit_size);
+      progress |= lower_var_bit_size_types(shader, var, min_bit_size, max_bit_size);
 
    if (modes & nir_var_function_temp) {
       nir_foreach_function_impl(impl, shader) {
          nir_foreach_function_temp_variable(var, impl)
-            progress |= lower_var_bit_size_types(var, min_bit_size, max_bit_size);
+            progress |= lower_var_bit_size_types(shader, var, min_bit_size, max_bit_size);
       }
    }
 
@@ -653,83 +494,134 @@ dxil_nir_remove_oob_array_accesses(nir_shader *shader)
                                      NULL);
 }
 
-static bool
-lower_shared_atomic(nir_builder *b, nir_intrinsic_instr *intr, nir_variable *var)
+/*
+ * This pass operates only on 32-bit scalars, so this callback instructs
+ * nir_lower_mem_access_bit_sizes_options to turn all shared access into
+ * 32-bit scalars. We don't want to use 8-bit accesses, since that would be
+ * challenging to optimize the resulting pack/unpack on some drivers. Larger
+ * 32-bit access however requires nontrivial tracking to extract/insert. Since
+ * nir_lower_mem_access_bit_sizes already has that code, we use it in this pass
+ * instead of NIH'ing it here.
+ */
+static nir_mem_access_size_align
+mem_access_cb(nir_intrinsic_op intrin, uint8_t bytes, uint8_t bit_size,
+              uint32_t align, uint32_t align_offset, bool offset_is_const,
+              enum gl_access_qualifier access, const void *cb_data)
 {
+   return (nir_mem_access_size_align){
+      .num_components = 1,
+      .bit_size = 32,
+      .align = 4,
+      .shift = nir_mem_access_shift_method_scalar,
+   };
+}
+
+/*
+ * Thanks to nir_lower_mem_access_bit_sizes, we can lower shared intrinsics 1:1
+ * to word-based array access.
+ */
+static bool
+lower_shared_to_var(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   nir_variable *shared = data;
    b->cursor = nir_before_instr(&intr->instr);
 
-   nir_def *offset =
-      nir_iadd_imm(b, intr->src[0].ssa, nir_intrinsic_base(intr));
-   nir_def *index = nir_ushr_imm(b, offset, 2);
+   switch (intr->intrinsic) {
+      case nir_intrinsic_store_shared: {
+         nir_def *index = nir_udiv_aligned_4(b, intr->src[1].ssa);
+         nir_def *value = intr->src[0].ssa;
 
-   nir_deref_instr *deref = nir_build_deref_array(b, nir_build_deref_var(b, var), index);
-   nir_def *result;
-   if (intr->intrinsic == nir_intrinsic_shared_atomic_swap)
-      result = nir_deref_atomic_swap(b, 32, &deref->def, intr->src[1].ssa, intr->src[2].ssa,
-                                     .atomic_op = nir_intrinsic_atomic_op(intr));
-   else
-      result = nir_deref_atomic(b, 32, &deref->def, intr->src[1].ssa,
-                                .atomic_op = nir_intrinsic_atomic_op(intr));
+         index = nir_u2uN(b, index, nir_get_ptr_bitsize(b->shader));
+         nir_store_array_var(b, shared, index, value, nir_component_mask(1));
+         break;
+      }
+      case nir_intrinsic_load_shared: {
+         nir_def *index = nir_udiv_aligned_4(b, intr->src[0].ssa);
 
-   nir_def_replace(&intr->def, result);
+         index = nir_u2uN(b, index, nir_get_ptr_bitsize(b->shader));
+         nir_def_rewrite_uses(&intr->def, nir_load_array_var(b, shared, index));
+         break;
+      }
+      case nir_intrinsic_shared_atomic:
+      case nir_intrinsic_shared_atomic_swap: {
+         nir_def *index = nir_udiv_aligned_4(b, intr->src[0].ssa);
+
+         index = nir_u2uN(b, index, nir_get_ptr_bitsize(b->shader));
+         nir_deref_instr *deref = nir_build_deref_array(b, nir_build_deref_var(b, shared), index);
+         
+         if (intr->intrinsic == nir_intrinsic_shared_atomic_swap)
+            nir_def_rewrite_uses(&intr->def, nir_deref_atomic_swap(b, 32, &deref->def, intr->src[1].ssa, intr->src[2].ssa,
+                                                                   .atomic_op = nir_intrinsic_atomic_op(intr)));
+         else
+            nir_def_rewrite_uses(&intr->def, nir_deref_atomic(b, 32, &deref->def, intr->src[1].ssa,
+                                                              .atomic_op = nir_intrinsic_atomic_op(intr)));
+         break;
+      }
+      default:
+         return false;
+   }
+
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static bool
+dxil_nir_lower_shared_to_var(nir_shader *nir)
+{
+   unsigned words = DIV_ROUND_UP(nir->info.shared_size, 4);
+
+   /* Early exit in the common case that scratch is not used. */
+   if (words == 0) {
+      return false;
+   }
+
+   /* First, lower bit sizes and vectors as required by lower_shared_to_var */
+   nir_lower_mem_access_bit_sizes_options lower_mem_access_options = {
+      .modes = nir_var_mem_shared,
+      .callback = mem_access_cb,
+      .may_lower_unaligned_stores_to_atomics = true,
+   };
+   NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &lower_mem_access_options);
+
+   /* Then, back shared by an array of words and turn all shared access into
+    * array access. */
+   const glsl_type *type_ = glsl_array_type(glsl_uint_type(), words, 1);
+   nir_variable *var = nir_variable_create(nir, nir_var_mem_shared, type_, "shared");
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_function_intrinsics_pass(impl, lower_shared_to_var, nir_metadata_control_flow, var);
+   }
+
+   /* After lowering, we've eliminated all shared memory in the shader. */
+   nir->info.shared_size = 0;
+
+   /* Now clean up the mess we made */
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(progress, nir, nir_opt_constant_folding);
+      NIR_PASS(progress, nir, nir_opt_algebraic);
+      NIR_PASS(progress, nir, nir_opt_copy_prop);
+      NIR_PASS(progress, nir, nir_opt_cse);
+      NIR_PASS(progress, nir, nir_opt_dce);
+   } while (progress);
+
    return true;
 }
 
 bool
-dxil_nir_lower_loads_stores_to_dxil(nir_shader *nir,
-                                    const struct dxil_nir_lower_loads_stores_options *options)
+dxil_nir_scratch_and_shared_to_dxil(nir_shader *nir)
 {
    bool progress = nir_remove_dead_variables(nir, nir_var_function_temp | nir_var_mem_shared, NULL);
-   nir_variable *shared_var = NULL;
-   if (nir->info.shared_size) {
-      shared_var = nir_variable_create(nir, nir_var_mem_shared,
-                                       glsl_array_type(glsl_uint_type(), DIV_ROUND_UP(nir->info.shared_size, 4), 4),
-                                       "lowered_shared_mem");
-   }
 
    unsigned ptr_size = nir->info.cs.ptr_size;
    if (nir->info.stage == MESA_SHADER_KERNEL) {
       /* All the derefs created here will be used as GEP indices so force 32-bit */
       nir->info.cs.ptr_size = 32;
    }
-   nir_foreach_function_impl(impl, nir) {
-      nir_builder b = nir_builder_create(impl);
-
-      nir_variable *scratch_var = NULL;
-      if (nir->scratch_size) {
-         const struct glsl_type *scratch_type = glsl_array_type(glsl_uint_type(), DIV_ROUND_UP(nir->scratch_size, 4), 4);
-         scratch_var = nir_local_variable_create(impl, scratch_type, "lowered_scratch_mem");
-      }
-
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr_safe(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-
-            switch (intr->intrinsic) {
-            case nir_intrinsic_load_shared:
-               progress |= lower_32b_offset_load(&b, intr, shared_var);
-               break;
-            case nir_intrinsic_load_scratch:
-               progress |= lower_32b_offset_load(&b, intr, scratch_var);
-               break;
-            case nir_intrinsic_store_shared:
-               progress |= lower_32b_offset_store(&b, intr, shared_var);
-               break;
-            case nir_intrinsic_store_scratch:
-               progress |= lower_32b_offset_store(&b, intr, scratch_var);
-               break;
-            case nir_intrinsic_shared_atomic:
-            case nir_intrinsic_shared_atomic_swap:
-               progress |= lower_shared_atomic(&b, intr, shared_var);
-               break;
-            default:
-               break;
-            }
-         }
-      }
-   }
+   progress |= nir_lower_scratch_to_var(nir);
+   progress |= dxil_nir_lower_shared_to_var(nir);
    if (nir->info.stage == MESA_SHADER_KERNEL) {
       nir->info.cs.ptr_size = ptr_size;
    }
@@ -840,7 +732,7 @@ cast_phi(nir_builder *b, nir_phi_instr *phi, unsigned new_bit_size)
       assert(num_components == 0 || num_components == src->src.ssa->num_components);
       num_components = src->src.ssa->num_components;
 
-      b->cursor = nir_after_instr_and_phis(src->src.ssa->parent_instr);
+      b->cursor = nir_after_instr_and_phis(nir_def_instr(src->src.ssa));
 
       nir_def *cast = nir_u2uN(b, src->src.ssa, new_bit_size);
 
@@ -906,9 +798,9 @@ struct dxil_nir_split_clip_cull_distance_params {
  * 
  * This pass can deal with splitting across two axes:
  * 1. Given { float clip[5]; float cull[3]; }, split clip into clip[4] and clip1[1]. This is
- *    what's produced by nir_lower_clip_cull_distance_array_vars.
+ *    what's produced by nir_merge_clip_cull_distance_vars.
  * 2. Given { float clip[4]; float clipcull[4]; }, split clipcull into clip1[1] and cull[3].
- *    This is what's produced by the sequence of nir_lower_clip_cull_distance_array_vars, then
+ *    This is what's produced by the sequence of nir_merge_clip_cull_distance_vars, then
  *    I/O lowering, vectorization, optimization, and I/O un-lowering.
  */
 static bool
@@ -933,7 +825,7 @@ dxil_nir_split_clip_cull_distance_instr(nir_builder *b,
    nir_variable *new_var = params->new_var[new_var_idx];
 
    /* The location should only be inside clip distance, because clip
-    * and cull should've been merged by nir_lower_clip_cull_distance_array_vars()
+    * and cull should've been merged by nir_merge_clip_cull_distance_vars()
     */
    assert(var->data.location == VARYING_SLOT_CLIP_DIST0 ||
           var->data.location == VARYING_SLOT_CLIP_DIST1);
@@ -1652,7 +1544,7 @@ lower_ubo_array_one_to_static(struct nir_builder *b,
    if (nir_src_is_const(index->src[0]) && nir_src_as_uint(index->src[0]) == 0)
       return false;
 
-   if (nir_intrinsic_desc_type(index) != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+   if (nir_intrinsic_desc_type(index) != nir_descriptor_type_uniform_buffer)
       return false;
 
    b->cursor = nir_instr_remove(&index->instr);
@@ -2051,7 +1943,7 @@ split_unaligned_store(nir_builder *b, nir_intrinsic_instr *intrin, unsigned alig
    nir_def *value = intrin->src[1].ssa;
    unsigned comp_size = value->bit_size / 8;
    unsigned num_comps = value->num_components;
-
+   
    b->cursor = nir_before_instr(&intrin->instr);
 
    nir_deref_instr *ptr = nir_src_as_deref(intrin->src[0]);
@@ -2061,9 +1953,13 @@ split_unaligned_store(nir_builder *b, nir_intrinsic_instr *intrin, unsigned alig
 
    unsigned num_stores = DIV_ROUND_UP(comp_size * num_comps, alignment);
    for (unsigned i = 0; i < num_stores; ++i) {
-      nir_def *substore_val = nir_extract_bits(b, &value, 1, i * alignment * 8, 1, alignment * 8);
-      nir_deref_instr *elem = nir_build_deref_ptr_as_array(b, cast, nir_imm_intN_t(b, i, cast->def.bit_size));
-      nir_store_deref_with_access(b, elem, substore_val, ~0, access);
+      unsigned first_src_comp = i * alignment / comp_size;
+      /* If write mask has holes, alignment will be set to scalar size */
+      if (nir_intrinsic_write_mask(intrin) & (1u << first_src_comp)) {
+         nir_def *substore_val = nir_extract_bits(b, &value, 1, i * alignment * 8, 1, alignment * 8);
+         nir_deref_instr *elem = nir_build_deref_ptr_as_array(b, cast, nir_imm_intN_t(b, i, cast->def.bit_size));
+         nir_store_deref_with_access(b, elem, substore_val, ~0, access);
+      }
    }
 }
 
@@ -2123,6 +2019,9 @@ lower_unaligned_load_store(nir_builder *b, nir_instr *instr, void *state)
    if (intrin->intrinsic == nir_intrinsic_load_deref)
       return split_unaligned_load(b, intrin, alignment);
    else {
+      /* If the write mask has holes, then force the split to be per-component */
+      if (nir_intrinsic_write_mask(intrin) != (1 << intrin->src[1].ssa->num_components) - 1)
+         alignment = MIN2(alignment, intrin->src[1].ssa->bit_size * 8);
       split_unaligned_store(b, intrin, alignment);
       return NIR_LOWER_INSTR_PROGRESS_REPLACE;
    }
@@ -2206,7 +2105,7 @@ lower_subgroup_scan(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_def *thread_in_range = intr->intrinsic == nir_intrinsic_inclusive_scan ?
       nir_ige(b, subgroup_id, loop_counter) :
       nir_ilt(b, loop_counter, subgroup_id);
-   nir_def *thread_active = nir_ballot_bitfield_extract(b, 1, active_threads, loop_counter);
+   nir_def *thread_active = nir_ballot_bitfield_extract(b, active_threads, loop_counter);
 
    nir_if *if_active_thread = nir_push_if(b, nir_iand(b, thread_in_range, thread_active));
    nir_def *result = nir_build_alu2(b, op, nir_load_var(b, result_var), other_thread_val);
@@ -2214,10 +2113,11 @@ lower_subgroup_scan(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_pop_if(b, if_active_thread);
 
    nir_store_var(b, loop_counter_var, nir_iadd_imm(b, loop_counter, 1), 1);
-   nir_jump(b, nir_jump_continue);
+
+   nir_push_else(b, nif);
+   nir_jump(b, nir_jump_break);
    nir_pop_if(b, nif);
 
-   nir_jump(b, nir_jump_break);
    nir_pop_loop(b, loop);
 
    result = nir_load_var(b, result_var);
@@ -2305,13 +2205,13 @@ add_def_to_worklist(nir_def *def, void *state)
 {
    nir_foreach_use_including_if(src, def) {
       if (nir_src_is_if(src)) {
-         nir_if *nif = nir_src_parent_if(src);
+         nir_if *nif = nir_src_use_if(src);
          nir_foreach_block_in_cf_node(block, &nif->cf_node) {
             nir_foreach_instr(instr, block)
                nir_instr_worklist_push_tail(state, instr);
          }
       } else
-         nir_instr_worklist_push_tail(state, nir_src_parent_instr(src));
+         nir_instr_worklist_push_tail(state, nir_src_use_instr(src));
    }
    return true;
 }
@@ -2396,15 +2296,16 @@ propagate_input_to_output_dependencies(struct dxil_module *mod, nir_intrinsic_in
    if (!set_input_bits(mod, load_intr, input_bits, &tables, &table_sizes))
       return false;
 
-   nir_instr_worklist *worklist = nir_instr_worklist_create();
-   nir_instr_worklist_push_tail(worklist, &load_intr->instr);
+   nir_instr_worklist worklist;
+   nir_instr_worklist_init(&worklist);
+   nir_instr_worklist_push_tail(&worklist, &load_intr->instr);
    bool any_bits_set = false;
-   nir_foreach_instr_in_worklist(instr, worklist) {
+   nir_foreach_instr_in_worklist(instr, &worklist) {
       if (instr->pass_flags)
          continue;
 
       instr->pass_flags = 1;
-      nir_foreach_def(instr, add_def_to_worklist, worklist);
+      nir_foreach_def(instr, add_def_to_worklist, &worklist);
       switch (instr->type) {
       case nir_instr_type_jump: {
          nir_jump_instr *jump = nir_instr_as_jump(instr);
@@ -2416,7 +2317,7 @@ propagate_input_to_output_dependencies(struct dxil_module *mod, nir_intrinsic_in
                parent = parent->parent;
             nir_foreach_block_in_cf_node(block, parent)
                nir_foreach_instr(i, block)
-               nir_instr_worklist_push_tail(worklist, i);
+               nir_instr_worklist_push_tail(&worklist, i);
             }
             break;
          default:
@@ -2442,7 +2343,7 @@ propagate_input_to_output_dependencies(struct dxil_module *mod, nir_intrinsic_in
       }
    }
 
-   nir_instr_worklist_destroy(worklist);
+   nir_instr_worklist_fini(&worklist);
    return any_bits_set;
 }
 
@@ -2798,11 +2699,38 @@ struct undefined_varying_masks {
    uint64_t io_mask;
    uint32_t patch_io_mask;
    const BITSET_WORD *frac_io_mask;
+
+   /* Stage of the shader being processed; used to scope cross-stage
+    * preservation heuristics to TCS<->TES linkage where they apply. */
+   mesa_shader_stage stage;
+
+   /* For kill_unused_outputs: locations of shader_out variables that have at
+    * least one load_deref use in the same shader (e.g. TCS patch-constant
+    * function reading back per-vertex outputs). These must be kept alive even
+    * if the next stage doesn't read them. */
+   uint64_t intra_shader_load_mask;
+   uint32_t intra_shader_patch_load_mask;
 };
 
 static bool
 is_dead_in_variable(nir_variable *var, void *data)
 {
+   const struct undefined_varying_masks *masks = data;
+
+   /* Only TES needs this: placeholder tess-level inputs (synthesized by
+    * spirv_to_dxil for signature matching with HS) have no local uses but
+    * must be preserved. Other stages don't synthesize such placeholders,
+    * and it's perfectly valid for a prev stage to write outputs the next
+    * stage doesn't read. */
+   if (masks && masks->stage == MESA_SHADER_TESS_EVAL) {
+      unsigned loc = var->data.patch && var->data.location >= VARYING_SLOT_PATCH0 ?
+         var->data.location - VARYING_SLOT_PATCH0 : var->data.location;
+      uint64_t written = var->data.patch && var->data.location >= VARYING_SLOT_PATCH0 ?
+         masks->patch_io_mask : masks->io_mask;
+      if (BITFIELD64_RANGE(loc, glsl_varying_count(var->type)) & written)
+         return false;
+   }
+
    switch (var->data.location) {
    /* Only these values can be system generated values in addition to varyings */
    case VARYING_SLOT_PRIMITIVE_ID:
@@ -2873,7 +2801,8 @@ dxil_nir_kill_undefined_varyings(nir_shader *shader, uint64_t prev_stage_written
    struct undefined_varying_masks masks = {
       .io_mask = prev_stage_written_mask,
       .patch_io_mask = prev_stage_patch_written_mask,
-      .frac_io_mask = prev_stage_frac_output_mask
+      .frac_io_mask = prev_stage_frac_output_mask,
+      .stage = shader->info.stage,
    };
    bool progress = nir_shader_instructions_pass(shader,
                                                 kill_undefined_varyings,
@@ -2930,6 +2859,15 @@ kill_unused_outputs(struct nir_builder *b,
    unsigned loc = var->data.patch && var->data.location >= VARYING_SLOT_PATCH0 ?
       var->data.location - VARYING_SLOT_PATCH0 :
       var->data.location;
+
+   /* Outputs read back by load_deref in the same shader (e.g. TCS patch-
+    * constant function reading per-vertex outputs after a barrier) must
+    * stay alive even if the next stage doesn't consume them. */
+   uint64_t intra = var->data.patch && var->data.location >= VARYING_SLOT_PATCH0 ?
+      masks->intra_shader_patch_load_mask : masks->intra_shader_load_mask;
+   if (BITFIELD64_RANGE(loc, glsl_varying_count(var->type)) & intra)
+      return false;
+
    uint64_t read = var->data.patch && var->data.location >= VARYING_SLOT_PATCH0 ?
       masks->patch_io_mask : masks->io_mask;
    if (BITFIELD64_RANGE(loc, glsl_varying_count(var->type)) & read) {
@@ -2955,8 +2893,35 @@ dxil_nir_kill_unused_outputs(nir_shader *shader, uint64_t next_stage_read_mask, 
    struct undefined_varying_masks masks = {
       .io_mask = next_stage_read_mask,
       .patch_io_mask = next_stage_patch_read_mask,
-      .frac_io_mask = next_stage_frac_input_mask
+      .frac_io_mask = next_stage_frac_input_mask,
+      .stage = shader->info.stage,
    };
+
+   /* In TCS, the patch-constant function reads per-vertex outputs via
+    * output[i].x after a barrier; such outputs must be preserved even if
+    * the next stage doesn't consume them. load_deref on shader_out is only
+    * valid in TCS, so scope the scan to that stage. */
+   if (shader->info.stage == MESA_SHADER_TESS_CTRL) {
+      nir_function_impl *entrypoint = nir_shader_get_entrypoint(shader);
+      nir_foreach_block(block, entrypoint) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_deref)
+               continue;
+            nir_variable *var = nir_intrinsic_get_var(intr, 0);
+            if (!var || var->data.mode != nir_var_shader_out)
+               continue;
+            if (var->data.patch && var->data.location >= VARYING_SLOT_PATCH0) {
+               unsigned loc = var->data.location - VARYING_SLOT_PATCH0;
+               masks.intra_shader_patch_load_mask |= BITFIELD_RANGE(loc, glsl_varying_count(var->type));
+            } else {
+               masks.intra_shader_load_mask |= BITFIELD64_RANGE(var->data.location, glsl_varying_count(var->type));
+            }
+         }
+      }
+   }
 
    bool progress = nir_shader_instructions_pass(shader,
                                                 kill_unused_outputs,
@@ -2974,4 +2939,107 @@ dxil_nir_kill_unused_outputs(nir_shader *shader, uint64_t next_stage_read_mask, 
    };
    progress |= nir_remove_dead_variables(shader, nir_var_shader_out, &options);
    return progress;
+}
+
+void
+dxil_nir_propagate_interp_to_outputs(nir_shader *prev_stage_nir,
+                                     const nir_shader *fs_nir)
+{
+   /* Work around a bug in some D3D12 drivers where the interpolation mode on
+    * outputs of the previous shader stage must match the interpolation mode on
+    * the corresponding fragment shader inputs. Back-propagate interpolation
+    * qualifiers (interpolation, centroid, sample) from FS inputs to the
+    * previous stage's outputs.
+    */
+   assert(fs_nir->info.stage == MESA_SHADER_FRAGMENT);
+
+   nir_foreach_variable_with_modes(fs_input, fs_nir, nir_var_shader_in) {
+      unsigned loc = fs_input->data.location;
+
+      /* Skip system values - only propagate for user varyings */
+      if (loc < VARYING_SLOT_VAR0)
+         continue;
+
+      nir_foreach_variable_with_modes(prev_output, prev_stage_nir,
+                                      nir_var_shader_out) {
+         if (prev_output->data.location == loc) {
+            prev_output->data.interpolation = fs_input->data.interpolation;
+            prev_output->data.centroid = fs_input->data.centroid;
+            prev_output->data.sample = fs_input->data.sample;
+         }
+      }
+   }
+}
+
+/* Without this, an HS output that survives the kill pass (e.g. via the
+ * intra-shader scratchpad pattern) but has no matching DS input makes
+ * D3D12 CreatePipelineState fail with E_INVALIDARG. */
+bool
+dxil_nir_pad_tes_input_signature(nir_shader *tes, const nir_shader *tcs)
+{
+   if (!tcs || !tes ||
+       tes->info.stage != MESA_SHADER_TESS_EVAL ||
+       tcs->info.stage != MESA_SHADER_TESS_CTRL)
+      return false;
+
+   bool added = false;
+
+   /* Pad only for outputs that TCS reads back itself -- the ones
+    * kill_unused_outputs keeps alive when TES doesn't read them. Padding
+    * DS for anything else produces a longer input sig than HS output. */
+   const uint64_t tcs_intra_read = tcs->info.outputs_read;
+   const uint32_t tcs_intra_patch_read = tcs->info.patch_outputs_read;
+
+   nir_foreach_variable_with_modes(out_var, tcs, nir_var_shader_out) {
+      unsigned loc = out_var->data.location;
+      switch (loc) {
+      case VARYING_SLOT_POS:
+      case VARYING_SLOT_PSIZ:
+      case VARYING_SLOT_PRIMITIVE_ID:
+      case VARYING_SLOT_LAYER:
+      case VARYING_SLOT_VIEWPORT:
+         continue;
+      }
+
+      bool intra_accessed;
+      if (out_var->data.patch && loc >= VARYING_SLOT_PATCH0)
+         intra_accessed = tcs_intra_patch_read & BITFIELD_BIT(loc - VARYING_SLOT_PATCH0);
+      else
+         intra_accessed = tcs_intra_read & BITFIELD64_BIT(loc);
+      if (!intra_accessed)
+         continue;
+
+      if (nir_find_variable_with_location(tes, nir_var_shader_in, loc))
+         continue;
+
+      nir_variable *v = nir_variable_create(tes, nir_var_shader_in, out_var->type,
+                                            out_var->name ? out_var->name : "tes_pad");
+      v->data = out_var->data;
+      v->data.mode = nir_var_shader_in;
+      v->data.read_only = 1;
+      added = true;
+   }
+
+   /* Tess levels come from the fixed-function tessellator, not TCS code. */
+   const struct {
+      gl_varying_slot loc;
+      const char *name;
+      uint8_t arr_len;
+   } tess_levels[] = {
+      { VARYING_SLOT_TESS_LEVEL_OUTER, "gl_TessLevelOuter", 4 },
+      { VARYING_SLOT_TESS_LEVEL_INNER, "gl_TessLevelInner", 2 },
+   };
+   for (unsigned k = 0; k < ARRAY_SIZE(tess_levels); ++k) {
+      if (nir_find_variable_with_location(tes, nir_var_shader_in, tess_levels[k].loc))
+         continue;
+      const struct glsl_type *t = glsl_array_type(glsl_float_type(), tess_levels[k].arr_len, 0);
+      nir_variable *v = nir_variable_create(tes, nir_var_shader_in, t, tess_levels[k].name);
+      v->data.location = tess_levels[k].loc;
+      v->data.patch = true;
+      v->data.compact = true;
+      v->data.always_active_io = 1;
+      added = true;
+   }
+
+   return added;
 }

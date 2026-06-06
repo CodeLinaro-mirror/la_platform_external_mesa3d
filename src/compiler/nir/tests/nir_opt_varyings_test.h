@@ -76,8 +76,8 @@ protected:
       return UINT_MAX;
    }
 
-   void create_shaders(gl_shader_stage producer_stage,
-                       gl_shader_stage consumer_stage)
+   void create_shaders(mesa_shader_stage producer_stage,
+                       mesa_shader_stage consumer_stage)
    {
       _producer_builder =
          nir_builder_init_simple_shader(producer_stage, &options,
@@ -197,7 +197,7 @@ protected:
    has_non_io_offset_non_vertex_index_use(nir_builder *b, nir_def *def)
    {
       nir_foreach_use(src, def) {
-         nir_instr *instr = nir_src_parent_instr(src);
+         nir_instr *instr = nir_src_use_instr(src);
 
          if (instr->type == nir_instr_type_intrinsic) {
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
@@ -268,11 +268,11 @@ protected:
 
    void optimize()
    {
-      NIR_PASS(_, b1->shader, nir_copy_prop);
+      NIR_PASS(_, b1->shader, nir_opt_copy_prop);
       NIR_PASS(_, b1->shader, nir_opt_dce);
       NIR_PASS(_, b1->shader, nir_opt_cse);
 
-      NIR_PASS(_, b2->shader, nir_copy_prop);
+      NIR_PASS(_, b2->shader, nir_opt_copy_prop);
       NIR_PASS(_, b2->shader, nir_opt_dce);
       NIR_PASS(_, b2->shader, nir_opt_cse);
    }
@@ -325,7 +325,7 @@ shader_contains_instr(nir_builder *b, nir_instr *i)
 static inline bool
 shader_contains_def(nir_builder *b, nir_def *def)
 {
-   return shader_contains_instr(b, def->parent_instr);
+   return shader_contains_instr(b, nir_def_instr(def));
 }
 
 static inline bool
@@ -377,19 +377,24 @@ is_per_vertex(nir_builder *b, gl_varying_slot slot, bool is_input)
 
 static inline nir_def *
 load_input_output(nir_builder *b, gl_varying_slot slot, unsigned component,
-                  nir_alu_type type, unsigned vertex_index, bool output)
+                  nir_alu_type type, int vertex_index, bool output)
 {
    unsigned bit_size = type & ~(nir_type_float | nir_type_int | nir_type_uint);
    nir_def *zero = nir_imm_int(b, 0);
-   nir_def *def;
+   nir_def *def, *vertex_index_def;
 
    if (is_per_vertex(b, slot, true)) {
       if (output) {
          def = nir_load_per_vertex_output(b, 1, bit_size,
                                           nir_imm_int(b, vertex_index), zero);
       } else {
+         if (b->shader->info.stage == MESA_SHADER_TESS_CTRL && vertex_index < 0)
+            vertex_index_def = nir_load_invocation_id(b);
+         else
+            vertex_index_def = nir_imm_int(b, vertex_index);
+
          def = nir_load_per_vertex_input(b, 1, bit_size,
-                                         nir_imm_int(b, vertex_index), zero);
+                                         vertex_index_def, zero);
       }
    } else {
       if (output)
@@ -563,7 +568,7 @@ load_interpolated_input_tes(nir_builder *b, gl_varying_slot slot,
 
 static inline nir_def *
 load_input(nir_builder *b, gl_varying_slot slot, unsigned component,
-           nir_alu_type type, unsigned vertex_index, unsigned interp)
+           nir_alu_type type, int vertex_index, unsigned interp)
 {
    if (b->shader->info.stage == MESA_SHADER_FRAGMENT && interp != INTERP_FLAT) {
       return load_input_interp(b, slot, component, type, interp);
@@ -578,7 +583,7 @@ load_input(nir_builder *b, gl_varying_slot slot, unsigned component,
 
 static inline nir_def *
 load_output(nir_builder *b, gl_varying_slot slot, unsigned component,
-            nir_alu_type type, unsigned vertex_index)
+            nir_alu_type type, int vertex_index)
 {
    return load_input_output(b, slot, component, type, vertex_index, true);
 }

@@ -47,6 +47,35 @@ if get_option('mediafoundation-store-dll')
   mf_cpp_args += '-DBUILD_FOR_MSDK' # Can use #if BUILD_FOR_MSDK in .cpp code
 endif
 
+# InputQPSettings::step was renamed to ::steps in BR (Bromine) SDK
+# Probe which field name the installed SDK exposes.
+_inputqp_has_steps = cc.compiles(
+  '''
+  #include <windows.h>
+  #include <mfapi.h>
+  void test() { InputQPSettings s; (void)s.steps; }
+  ''',
+  name : 'InputQPSettings::steps present',
+)
+if _inputqp_has_steps
+  message('InputQPSettings: using field "steps"')
+  mf_cpp_args += '-DINPUTQPSETTINGS_HAS_STEPS'
+else
+  _inputqp_has_step = cc.compiles(
+    '''
+    #include <windows.h>
+    #include <mfapi.h>
+    void test() { InputQPSettings s; (void)s.step; }
+    ''',
+    name : 'InputQPSettings::step present',
+  )
+  if _inputqp_has_step
+    message('InputQPSettings: using field "step"')
+  else
+    error('InputQPSettings has neither "steps" nor "step" — unsupported Windows SDK version')
+  endif
+endif
+
 mediafoundation_files = files(
   'codecapi.cpp',
   'encode.cpp',
@@ -66,6 +95,8 @@ mediafoundation_files = files(
   'reference_frames_tracker_av1.cpp',
   'reference_frames_tracker_h264.cpp',
   'reference_frames_tracker_hevc.cpp',
+  'stats_buffer_manager.cpp',
+  'd3d12_suballoc_mediabuffer.cpp',
   'videobufferlock.cpp',
   'wpptrace.cpp',
 )
@@ -105,7 +136,8 @@ endforeach
 mediafoundation_wpp_preprocess = custom_target(
   'mediafoundation_wpp_preprocess',
   capture : true,
-  build_always: true,
+  build_by_default : true,
+  build_always_stale : true,
   input : mediafoundation_files,
   output : 'mediafoundation_wpp_preprocess.dummy.h',
   command : ['tracewpp', '-cfgdir:@CURRENT_SOURCE_DIR@/wppconfig/rev1', '-scan:@CURRENT_SOURCE_DIR@/wpptrace.h', '-odir:@OUTDIR@', '@' + fs.relative_to(mediafoundation_wpp_rsp, 'a:\\')]
@@ -120,7 +152,7 @@ foreach codec : mft_codecs
     gnu_symbol_visibility : 'hidden',
     cpp_args : mf_codecs_cpp_args[codec],
     override_options: ['cpp_std=c++20'],
-    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux],
+    include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux],
     dependencies : [idep_mesautil, dep_dxheaders],
   )
   mediafoundation_st += {codec : lib}

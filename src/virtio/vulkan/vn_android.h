@@ -17,63 +17,41 @@
 #include <vulkan/vulkan.h>
 #include <vulkan/vulkan_android.h>
 
-#if DETECT_OS_ANDROID
+#include "vk_android.h"
+
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
 
 VkResult
 vn_android_image_from_anb(struct vn_device *dev,
                           const VkImageCreateInfo *image_info,
-                          const VkNativeBufferANDROID *anb_info,
                           const VkAllocationCallbacks *alloc,
                           struct vn_image **out_img);
 
-struct vn_device_memory *
-vn_android_get_wsi_memory_from_bind_info(
-   struct vn_device *dev, const VkBindImageMemoryInfo *bind_info);
-
-const VkFormat *
-vn_android_format_to_view_formats(VkFormat format, uint32_t *out_count);
-
-uint64_t
-vn_android_get_ahb_usage(const VkImageUsageFlags usage,
-                         const VkImageCreateFlags flags);
+VkDeviceMemory
+vn_android_get_wsi_memory(struct vn_device *dev,
+                          const VkBindImageMemoryInfo *bind_info);
 
 VkResult
 vn_android_device_import_ahb(struct vn_device *dev,
                              struct vn_device_memory *mem,
                              const struct VkMemoryAllocateInfo *alloc_info);
 
-#else
+#else /* VK_USE_PLATFORM_ANDROID_KHR */
 
 static inline VkResult
 vn_android_image_from_anb(UNUSED struct vn_device *dev,
                           UNUSED const VkImageCreateInfo *image_info,
-                          UNUSED const VkNativeBufferANDROID *anb_info,
                           UNUSED const VkAllocationCallbacks *alloc,
                           UNUSED struct vn_image **out_img)
 {
    return VK_ERROR_OUT_OF_HOST_MEMORY;
 }
 
-static inline struct vn_device_memory *
-vn_android_get_wsi_memory_from_bind_info(
-   UNUSED struct vn_device *dev,
-   UNUSED const VkBindImageMemoryInfo *bind_info)
+static inline VkDeviceMemory
+vn_android_get_wsi_memory(UNUSED struct vn_device *dev,
+                          UNUSED const VkBindImageMemoryInfo *bind_info)
 {
-   return NULL;
-}
-
-static inline const VkFormat *
-vn_android_format_to_view_formats(UNUSED VkFormat format,
-                                  UNUSED uint32_t *out_count)
-{
-   return NULL;
-}
-
-static inline uint64_t
-vn_android_get_ahb_usage(UNUSED const VkImageUsageFlags usage,
-                         UNUSED const VkImageCreateFlags flags)
-{
-   return 0;
+   return VK_NULL_HANDLE;
 }
 
 static inline VkResult
@@ -85,12 +63,6 @@ vn_android_device_import_ahb(
    return VK_ERROR_OUT_OF_HOST_MEMORY;
 }
 
-static inline uint32_t
-vn_android_get_ahb_buffer_memory_type_bits(UNUSED struct vn_device *dev)
-{
-   return 0;
-}
-
-#endif /* DETECT_OS_ANDROID */
+#endif /* VK_USE_PLATFORM_ANDROID_KHR */
 
 #endif /* VN_ANDROID_H */

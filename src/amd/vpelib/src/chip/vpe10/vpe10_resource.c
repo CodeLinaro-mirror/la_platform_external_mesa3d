@@ -1,4 +1,4 @@
-/* Copyright 2022 Advanced Micro Devices, Inc.
+/* Copyright 2022-2025 Advanced Micro Devices, Inc.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -50,6 +50,13 @@
 #define LUT_ENTRY_SIZE    (2)
 #define LUT_NUM_COMPONENT (3)
 #define LUT_BUFFER_SIZE   (LUT_NUM_ENTRIES * LUT_ENTRY_SIZE * LUT_NUM_COMPONENT)
+#define SHAPER_LUT_DATA_POINTS_PER_CHANNEL (256)
+#define SHAPER_LUT_DMA_DATA_SIZE           (0)
+#define SHAPER_LUT_DMA_CONFIG_SIZE         (0)
+#define SHAPER_LUT_DMA_DATA_ALIGNMENT      (0)
+#define SHAPER_LUT_DMA_CONFIG_ALIGNMENT    (0)
+#define SHAPER_LUT_DMA_CONFIG_PADDING      (0)
+#define LUT_3D_DMA_ALIGNMENT               (0)
 // set field/register/bitfield name
 #define SFRB(field_name, reg_name, post_fix) .field_name = reg_name##__##field_name##post_fix
 
@@ -120,106 +127,201 @@ static const struct vpe10_opp_shift opp_shift = {OPP_FIELD_LIST_VPE10(__SHIFT)};
 
 static const struct vpe10_opp_mask opp_mask = {OPP_FIELD_LIST_VPE10(_MASK)};
 
-static struct vpe_caps caps = {
-    .max_input_size =
+static struct vpe_caps
+    caps =
         {
-            .width  = 16384,
-            .height = 16384,
-        },
-    .max_output_size =
-        {
-            .width  = 16384,
-            .height = 16384,
-        },
-    .min_input_size =
-        {
-            .width  = 1,
-            .height = 1,
-        },
-    .min_output_size =
-        {
-            .width  = 1,
-            .height = 1,
-        },
-    .lut_size               = LUT_BUFFER_SIZE,
-    .rotation_support       = 0,
-    .h_mirror_support       = 1,
-    .v_mirror_support       = 0,
-    .is_apu                 = 1,
-    .bg_color_check_support = 0,
-    .resource_caps =
-        {
-            .num_dpp       = 1,
-            .num_opp       = 1,
-            .num_mpc_3dlut = 1,
-            .num_queue     = 8,
-            .num_cdc_be    = 1,
-        },
-    .color_caps = {.dpp =
-                       {
-                           .pre_csc    = 1,
-                           .luma_key   = 0,
-                           .color_key  = 1,
-                           .dgam_ram   = 0,
-                           .post_csc   = 1,
-                           .gamma_corr = 1,
-                           .hw_3dlut   = 1,
-                           .ogam_ram   = 1, /**< programmable gam in output -> gamma_corr */
-                           .ocsc       = 0,
-                           .dgam_rom_caps =
+            .max_input_size =
+                {
+                    .width  = 16384,
+                    .height = 16384,
+                },
+            .max_output_size =
+                {
+                    .width  = 16384,
+                    .height = 16384,
+                },
+            .min_input_size =
+                {
+                    .width  = 1,
+                    .height = 1,
+                },
+            .min_output_size =
+                {
+                    .width  = 1,
+                    .height = 1,
+                },
+            .lut_size               = LUT_BUFFER_SIZE,
+            .rotation_support       = 0,
+            .h_mirror_support       = 1,
+            .v_mirror_support       = 0,
+            .is_apu                 = 1,
+            .bg_color_check_support = 0,
+
+            .prefer_external_scaler_coef = 1,
+
+            .resource_caps =
+                {
+                    .num_dpp       = 1,
+                    .num_opp       = 1,
+                    .num_mpc_3dlut = 1,
+                    .num_queue     = 8,
+                    .num_cdc_be    = 1,
+                },
+            .color_caps = {.dpp =
                                {
-                                   .srgb     = 1,
-                                   .bt2020   = 1,
-                                   .gamma2_2 = 1,
-                                   .pq       = 1,
-                                   .hlg      = 1,
+                                   .pre_csc    = 1,
+                                   .luma_key   = 0,
+                                   .color_key  = 1,
+                                   .dgam_ram   = 0,
+                                   .post_csc   = 1,
+                                   .gamma_corr = 1,
+                                   .hw_3dlut   = 1,
+                                   .ogam_ram   = 1, /**< programmable gam in output -> gamma_corr */
+                                   .ocsc       = 0,
+                                   .dgam_rom_caps =
+                                       {
+                                           .srgb     = 1,
+                                           .bt2020   = 1,
+                                           .gamma2_2 = 1,
+                                           .pq       = 1,
+                                           .hlg      = 1,
+                                       },
                                },
-                       },
-        .mpc =
-            {
-                .gamut_remap         = 1,
-                .ogam_ram            = 1,
-                .ocsc                = 1,
-                .shared_3d_lut       = 1,
-                .global_alpha        = 1,
-                .top_bottom_blending = 0,
-            }},
-    .plane_caps =
-        {
-            .per_pixel_alpha = 1,
-            .input_pixel_format_support =
+                .mpc =
+                    {
+                        .gamut_remap         = 1,
+                        .ogam_ram            = 1,
+                        .ocsc                = 1,
+                        .shared_3d_lut       = 1,
+                        .global_alpha        = 1,
+                        .top_bottom_blending = 0,
+                        .dma_3d_lut       = 0,
+                        .yuv_linear_blend = 0,
+                        .lut_dim_caps =
+                            {
+                                .dim_9  = 1,
+                                .dim_17 = 1,
+                                .dim_33 = 0,
+                            },
+                        .fast_load_caps =
+                            {
+                                .lut_3d_17 = 0,
+                                .lut_3d_33 = 0,
+                            },
+                        .lut_caps =
+                            {
+                                .lut_shaper_caps =
+                                    {
+                                        .dma_data             = 0,
+                                        .dma_config           = 0,
+                                        .non_monotonic        = 0,
+                                        .data_alignment       = SHAPER_LUT_DMA_DATA_ALIGNMENT,
+                                        .config_alignment     = SHAPER_LUT_DMA_CONFIG_ALIGNMENT,
+                                        .config_padding       = SHAPER_LUT_DMA_CONFIG_PADDING,
+                                        .data_size            = SHAPER_LUT_DMA_DATA_SIZE,
+                                        .config_size          = SHAPER_LUT_DMA_CONFIG_SIZE,
+                                        .data_pts_per_channel = SHAPER_LUT_DATA_POINTS_PER_CHANNEL,
+                                    },
+                                .lut_3dlut_caps =
+                                    {
+                                        .data_dim_9  = 1,
+                                        .data_dim_17 = 1,
+                                        .data_dim_33 = 0,
+                                        .dma_dim_9   = 0,
+                                        .dma_dim_17  = 0,
+                                        .dma_dim_33  = 0,
+                                        .alignment   = LUT_3D_DMA_ALIGNMENT,
+                                    },
+                                .lut_3d_compound = 0,
+                            },
+                    }},
+            .plane_caps =
                 {
-                    .argb_packed_32b = 1,
-                    .nv12            = 1,
-                    .fp16            = 0,
-                    .p010            = 1, /**< planar 4:2:0 10-bit */
-                    .p016            = 0, /**< planar 4:2:0 16-bit */
-                    .ayuv            = 0, /**< packed 4:4:4 */
-                    .yuy2            = 0, /**< packed 4:2:2 */
+                    .per_pixel_alpha = 1,
+                    .input_pixel_format_support =
+                        {
+                            .argb_packed_32b = 1,
+                            .nv12            = 1,
+                            .fp16            = 0,
+                            .p010            = 1, /**< planar 4:2:0 10-bit */
+                            .p016            = 0, /**< planar 4:2:0 16-bit */
+                            .ayuv            = 0, /**< packed 4:4:4 */
+                            .yuy2            = 0, /**< packed 4:2:2 */
+                            .y210            = 0, /**< packed 4:2:2 10-bit */
+                            .y216            = 0, /**< packed 4:2:2 16-bit */
+                            .p210            = 0, /**< planar 4:2:2 10-bit */
+                            .p216            = 0, /**< planar 4:2:2 16-bit */
+                            .rgb8_planar     = 0, /**< planar RGB 8-bit */
+                            .rgb16_planar    = 0, /**< planar RGB 16-bit */
+                            .yuv8_planar     = 0, /**< planar YUV 16-bit */
+                            .yuv16_planar    = 0, /**< planar YUV 16-bit */
+                            .fp16_planar     = 0, /**< planar RGB 8-bit */
+                            .rgbe            = 0, /**< shared exponent R9G9B9E5 */
+                            .rgb111110_fix   = 0, /**< fixed R11G11B10 */
+                            .rgb111110_float = 0, /**< float R11G11B10 */
+                            .argb_packed_64b = 0, /**< Packed RGBA formats 64-bits per pixel */
+                        },
+                    .output_pixel_format_support =
+                        {
+                            .argb_packed_32b = 1,
+                            .nv12            = 0,
+                            .fp16            = 1,
+                            .p010            = 0, /**< planar 4:2:0 10-bit */
+                            .p016            = 0, /**< planar 4:2:0 16-bit */
+                            .ayuv            = 0, /**< packed 4:4:4 */
+                            .yuy2            = 0, /**< packed 4:2:2 */
+                            .y210            = 0, /**< packed 4:2:2 10-bit */
+                            .y216            = 0, /**< packed 4:2:2 16-bit */
+                            .p210            = 0, /**< planar 4:2:2 10-bit */
+                            .p216            = 0, /**< planar 4:2:2 16-bit */
+                            .rgb8_planar     = 0, /**< planar RGB 8-bit */
+                            .rgb16_planar    = 0, /**< planar RGB 16-bit */
+                            .yuv8_planar     = 0, /**< planar YUV 16-bit */
+                            .yuv16_planar    = 0, /**< planar YUV 16-bit */
+                            .fp16_planar     = 0, /**< planar RGB 8-bit */
+                            .rgbe            = 0, /**< shared exponent R9G9B9E5 */
+                            .rgb111110_fix   = 0, /**< fixed R11G11B10 */
+                            .rgb111110_float = 0, /**< float R11G11B10 */
+                            .argb_packed_64b = 0, /**< Packed RGBA formats 64-bits per pixel */
+                        },
+                    .max_upscale_factor = 64000,
+
+                    /*
+                     * 4:1 downscaling ratio : 1000 / 4 = 250
+                     * vpelib does not support more than 4:1 to preserve quality
+                     * due to the limitation of using maximum number of 8 taps
+                     */
+                    .max_downscale_factor = 250,
+
+                    .pitch_alignment    = 256,
+                    .addr_alignment     = 256,
+                    .max_viewport_width = 1024,
                 },
-            .output_pixel_format_support =
+            .isharp_caps =
                 {
-                    .argb_packed_32b = 1,
-                    .nv12            = 0,
-                    .fp16            = 1,
-                    .p010            = 0, /**< planar 4:2:0 10-bit */
-                    .p016            = 0, /**< planar 4:2:0 16-bit */
-                    .ayuv            = 0, /**< packed 4:4:4 */
-                    .yuy2            = 0, /**< packed 4:2:2 */
+                    .support = false,
+                    .range =
+                        {
+                            .min  = 0,
+                            .max  = 0,
+                            .step = 0,
+                        },
                 },
-            .max_upscale_factor = 64000,
-
-            /*
-             * 4:1 downscaling ratio : 1000 / 4 = 250
-             * vpelib does not support more than 4:1 to preserve quality
-             * due to the limitation of using maximum number of 8 taps
-             */
-            .max_downscale_factor = 250,
-
-            .pitch_alignment    = 256,
-            .addr_alignment     = 256,
-            .max_viewport_width = 1024,
-        },
+            .easf_support           = 0,
+            .input_dcc_support      = 0,
+            .input_internal_dcc     = 0,
+            .output_dcc_support     = 0,
+            .output_internal_dcc    = 0,
+            .histogram_support      = 0,
+            .frod_support           = 0,
+            .alpha_blending_support = 0,
+            .alpha_fill_caps =
+                {
+                    .opaque        = 1,
+                    .bg_color      = 1,
+                    .destination   = 0,
+                    .source_stream = 0,
+                },
 };
 
 static bool vpe10_init_scaler_data(struct vpe_priv *vpe_priv, struct stream_ctx *stream_ctx,
@@ -228,7 +330,8 @@ static bool vpe10_init_scaler_data(struct vpe_priv *vpe_priv, struct stream_ctx 
     struct dpp *dpp;
     dpp = vpe_priv->resource.dpp[0];
 
-    calculate_scaling_ratios(scl_data, src_rect, dst_rect, stream_ctx->stream.surface_info.format);
+    vpe_calculate_scaling_ratios(
+        scl_data, src_rect, dst_rect, stream_ctx->stream.surface_info.format);
 
     scl_data->taps.v_taps   = stream_ctx->stream.scaling_info.taps.v_taps;
     scl_data->taps.h_taps   = stream_ctx->stream.scaling_info.taps.h_taps;
@@ -422,6 +525,7 @@ enum vpe_status vpe10_construct_resource(struct vpe_priv *vpe_priv, struct resou
 
     res->check_h_mirror_support            = vpe10_check_h_mirror_support;
     res->calculate_segments                = vpe10_calculate_segments;
+    res->get_max_seg_width                 = vpe10_get_max_seg_width;
     res->set_num_segments                  = vpe10_set_num_segments;
     res->split_bg_gap                      = vpe10_split_bg_gap;
     res->calculate_dst_viewport_and_active = vpe10_calculate_dst_viewport_and_active;
@@ -438,6 +542,12 @@ enum vpe_status vpe10_construct_resource(struct vpe_priv *vpe_priv, struct resou
     res->update_blnd_gamma                 = vpe10_update_blnd_gamma;
     res->update_output_gamma               = vpe10_update_output_gamma;
     res->validate_cached_param             = vpe10_validate_cached_param;
+    res->check_alpha_fill_support          = vpe10_check_alpha_fill_support;
+    res->reset_pipes          = NULL;
+    res->populate_frod_param  = NULL;
+    res->check_lut3d_compound = NULL;
+    res->update_opp_adjust_and_boundary = NULL;
+    res->calculate_shaper = vpe10_calculate_shaper;
 
     return VPE_STATUS_OK;
 err:
@@ -660,14 +770,20 @@ enum vpe_status vpe10_calculate_segments(
     const uint32_t      max_downscale_factor = vpe_priv->pub.caps->plane_caps.max_downscale_factor;
     struct dpp         *dpp                  = vpe_priv->resource.dpp[0];
     const uint32_t      max_lb_size          = dpp->funcs->get_line_buffer_size();
+    uint16_t            alignment            = 1;
 
-    for (stream_idx = 0; stream_idx < vpe_priv->num_streams; stream_idx++) {
+    for (stream_idx = 0; stream_idx < (uint16_t)vpe_priv->num_streams; stream_idx++) {
         stream_ctx = &vpe_priv->stream_ctx[stream_idx];
         src_rect   = &stream_ctx->stream.scaling_info.src_rect;
         dst_rect   = &stream_ctx->stream.scaling_info.dst_rect;
 
         if (stream_ctx->stream_type == VPE_STREAM_TYPE_BG_GEN)
             continue;
+
+        if (dst_rect->width == 0 && dst_rect->height == 0) {
+            stream_ctx->num_segments = 0;
+            continue;
+        }
 
         if (src_rect->width < VPE_MIN_VIEWPORT_SIZE || src_rect->height < VPE_MIN_VIEWPORT_SIZE ||
             dst_rect->width < VPE_MIN_VIEWPORT_SIZE || dst_rect->height < VPE_MIN_VIEWPORT_SIZE) {
@@ -683,6 +799,9 @@ enum vpe_status vpe10_calculate_segments(
             stream_ctx->num_segments = 0;
             continue;
         }
+
+        max_seg_width = vpe_priv->resource.get_max_seg_width(&vpe_priv->output_ctx,
+            stream_ctx->stream.surface_info.format, VPE_SCAN_PATTERN_0_DEGREE);
 
         /* If the source frame size in either dimension is 1 then the scaling ratio becomes 0
          * in that dimension. If destination frame size in any dimesnion is 1 the scaling ratio
@@ -727,15 +846,14 @@ enum vpe_status vpe10_calculate_segments(
         }
     }
 
-    max_seg_width = vpe_priv->pub.caps->plane_caps.max_viewport_width;
- 
     max_gaps = get_max_gap_num(vpe_priv, params, max_seg_width);
 
     gaps = vpe_zalloc(sizeof(struct vpe_rect) * max_gaps);
     if (!gaps)
         return VPE_STATUS_NO_MEMORY;
 
-    gaps_cnt = vpe_priv->resource.find_bg_gaps(vpe_priv, &(params->target_rect), gaps, max_gaps);
+    gaps_cnt = vpe_priv->resource.find_bg_gaps(
+        vpe_priv, &(params->target_rect), gaps, alignment, max_gaps);
 
     if (gaps_cnt > 0)
         vpe_priv->resource.create_bg_segments(vpe_priv, gaps, gaps_cnt, VPE_CMD_OPS_BG);
@@ -755,64 +873,31 @@ enum vpe_status vpe10_calculate_segments(
     return res;
 }
 
-static void build_clamping_params(
-    struct opp *opp, struct clamping_and_pixel_encoding_params *clamping)
+uint32_t vpe10_get_max_seg_width(struct output_ctx *output_ctx,
+    enum vpe_surface_pixel_format format, enum vpe_scan_direction scan)
 {
-    struct vpe_priv         *vpe_priv     = opp->vpe_priv;
-    struct vpe_surface_info *dst_surface  = &vpe_priv->output_ctx.surface;
-    enum vpe_color_range     output_range = dst_surface->cs.range;
+    return caps.plane_caps.max_viewport_width;
+}
 
-    memset(clamping, 0, sizeof(*clamping));
-    clamping->clamping_level = CLAMPING_FULL_RANGE;
-    clamping->c_depth        = vpe_get_color_depth(dst_surface->format);
-    if (output_range == VPE_COLOR_RANGE_STUDIO) {
-        if (!vpe_priv->init.debug.clamping_setting) {
-            switch (clamping->c_depth) {
-            case COLOR_DEPTH_888:
-                clamping->clamping_level = CLAMPING_LIMITED_RANGE_8BPC;
-                break;
-            case COLOR_DEPTH_101010:
-                clamping->clamping_level = CLAMPING_LIMITED_RANGE_10BPC;
-                break;
-            case COLOR_DEPTH_121212:
-                clamping->clamping_level = CLAMPING_LIMITED_RANGE_12BPC;
-                break;
-            default:
-                clamping->clamping_level =
-                    CLAMPING_FULL_RANGE; // for all the others bit depths set the full range
-                break;
-            }
-        } else {
-            switch (vpe_priv->init.debug.clamping_params.clamping_range) {
-            case VPE_CLAMPING_LIMITED_RANGE_8BPC:
-                clamping->clamping_level = CLAMPING_LIMITED_RANGE_8BPC;
-                break;
-            case VPE_CLAMPING_LIMITED_RANGE_10BPC:
-                clamping->clamping_level = CLAMPING_LIMITED_RANGE_10BPC;
-                break;
-            case VPE_CLAMPING_LIMITED_RANGE_12BPC:
-                clamping->clamping_level = CLAMPING_LIMITED_RANGE_12BPC;
-                break;
-            default:
-                clamping->clamping_level =
-                    CLAMPING_LIMITED_RANGE_PROGRAMMABLE; // for all the others set to programmable
-                                                         // range
-                clamping->r_clamp_component_lower =
-                    vpe_priv->output_ctx.clamping_params.r_clamp_component_lower;
-                clamping->g_clamp_component_lower =
-                    vpe_priv->output_ctx.clamping_params.g_clamp_component_lower;
-                clamping->b_clamp_component_lower =
-                    vpe_priv->output_ctx.clamping_params.b_clamp_component_lower;
-                clamping->r_clamp_component_upper =
-                    vpe_priv->output_ctx.clamping_params.r_clamp_component_upper;
-                clamping->g_clamp_component_upper =
-                    vpe_priv->output_ctx.clamping_params.g_clamp_component_upper;
-                clamping->b_clamp_component_upper =
-                    vpe_priv->output_ctx.clamping_params.b_clamp_component_upper;
-                break;
-            }
-        }
+static enum mpcc_blend_mode get_blend_mode(
+    enum mpc_mux_topsel topsel, enum mpc_mux_botsel botsel, bool bypass)
+{
+    enum mpcc_blend_mode blend_mode;
+    /* program mux and MPCC_MODE */
+    if (bypass) {
+        blend_mode = MPCC_BLEND_MODE_BYPASS;
+    } else if (botsel != MPC_MUX_BOTSEL_DISABLE) {
+        // ERROR: Actually VPE10 only supports 1 MPCC so botsel should always disable
+        VPE_ASSERT(0);
+        blend_mode = MPCC_BLEND_MODE_TOP_BOT_BLENDING;
+    } else {
+        // single layer, use Top layer bleneded with background color
+        if (topsel != MPC_MUX_TOPSEL_DISABLE)
+            blend_mode = MPCC_BLEND_MODE_TOP_LAYER_ONLY;
+        else // both layer disabled, pure bypass mode
+            blend_mode = MPCC_BLEND_MODE_BYPASS;
     }
+    return blend_mode;
 }
 
 int32_t vpe10_program_frontend(struct vpe_priv *vpe_priv, uint32_t pipe_idx, uint32_t cmd_idx,
@@ -904,7 +989,11 @@ int32_t vpe10_program_frontend(struct vpe_priv *vpe_priv, uint32_t pipe_idx, uin
         config_writer_complete(&vpe_priv->config_writer);
     }
 
-    vpe10_create_stream_ops_config(vpe_priv, pipe_idx, stream_ctx, cmd_input, cmd_info->ops);
+    enum mpcc_blend_mode blend_mode = get_blend_mode(
+        MPC_MUX_TOPSEL_DPP0, MPC_MUX_BOTSEL_DISABLE, vpe_priv->init.debug.mpc_bypass == 1);
+
+    vpe10_create_stream_ops_config(
+        vpe_priv, pipe_idx, stream_ctx, cmd_input, cmd_info->ops, blend_mode);
 
     /* start segment specific programming */
     vpe_priv->fe_cb_ctx.stream_sharing    = false;
@@ -933,9 +1022,11 @@ int32_t vpe10_program_backend(
 
     struct bit_depth_reduction_params         fmt_bit_depth;
     struct clamping_and_pixel_encoding_params clamp_param;
+    struct opp_pipe_control_params            pipe_ctrl_param;
     enum color_depth                          display_color_depth;
     uint16_t                                  alpha_16;
     bool                                      opp_dig_bypass = false;
+    struct fmt_control_params                 fmt_ctrl       = {0};
 
     vpe_priv->be_cb_ctx.vpe_priv = vpe_priv;
     config_writer_set_callback(
@@ -978,16 +1069,17 @@ int32_t vpe10_program_backend(
                 alpha_16 = 0xffff;
         }
 
-        opp->funcs->program_pipe_alpha(opp, alpha_16);
-        opp->funcs->program_pipe_bypass(opp, opp_dig_bypass);
+        pipe_ctrl_param.alpha         = alpha_16;
+        pipe_ctrl_param.bypass_enable = opp_dig_bypass;
+        opp->funcs->program_pipe_control(opp, &pipe_ctrl_param);
 
         display_color_depth = vpe_get_color_depth(surface_info->format);
-        build_clamping_params(opp, &clamp_param);
+        vpe_build_clamping_params(opp, &clamp_param);
         vpe_resource_build_bit_depth_reduction_params(opp, &fmt_bit_depth);
 
         // disable dynamic expansion for now as no use case
         opp->funcs->set_dyn_expansion(opp, false, display_color_depth);
-        opp->funcs->program_fmt(opp, &fmt_bit_depth, &clamp_param);
+        opp->funcs->program_fmt(opp, &fmt_bit_depth, &fmt_ctrl, &clamp_param);
         if (vpe_priv->init.debug.opp_pipe_crc_ctrl)
             opp->funcs->program_pipe_crc(opp, true);
 
@@ -1003,12 +1095,12 @@ enum vpe_status vpe10_populate_cmd_info(struct vpe_priv *vpe_priv)
     uint16_t             segment_idx;
     struct stream_ctx   *stream_ctx;
     struct vpe_cmd_info  cmd_info = {0};
-    bool                 tm_enabled;
+    enum lut3d_type      lut3d_type;
 
-    for (stream_idx = 0; stream_idx < vpe_priv->num_streams; stream_idx++) {
+    for (stream_idx = 0; stream_idx < (uint16_t)vpe_priv->num_streams; stream_idx++) {
         stream_ctx = &vpe_priv->stream_ctx[stream_idx];
 
-        tm_enabled = stream_ctx->stream.tm_params.UID != 0 || stream_ctx->stream.tm_params.enable_3dlut;
+        lut3d_type = vpe_get_stream_lut3d_type(stream_ctx);
 
         for (segment_idx = 0; segment_idx < stream_ctx->num_segments; segment_idx++) {
 
@@ -1024,7 +1116,7 @@ enum vpe_status vpe10_populate_cmd_info(struct vpe_priv *vpe_priv)
 
             cmd_info.num_inputs         = 1;
             cmd_info.ops                = VPE_CMD_OPS_COMPOSITING;
-            cmd_info.tm_enabled         = tm_enabled;
+            cmd_info.lut3d_type         = lut3d_type;
             cmd_info.insert_start_csync = false;
             cmd_info.insert_end_csync   = false;
             vpe_vector_push(vpe_priv->vpe_cmd_vector, &cmd_info);
@@ -1048,7 +1140,8 @@ enum vpe_status vpe10_populate_cmd_info(struct vpe_priv *vpe_priv)
 }
 
 void vpe10_create_stream_ops_config(struct vpe_priv *vpe_priv, uint32_t pipe_idx,
-    struct stream_ctx *stream_ctx, struct vpe_cmd_input *cmd_input, enum vpe_cmd_ops ops)
+    struct stream_ctx *stream_ctx, struct vpe_cmd_input *cmd_input, enum vpe_cmd_ops ops,
+    enum mpcc_blend_mode blend_mode)
 {
     /* put all hw programming that can be shared according to the cmd type within a stream here */
     struct mpcc_blnd_cfg blndcfg  = {0};
@@ -1156,6 +1249,7 @@ void vpe10_create_stream_ops_config(struct vpe_priv *vpe_priv, uint32_t pipe_idx
     blndcfg.top_gain            = 0x1f000;
     blndcfg.bottom_inside_gain  = 0x1f000;
     blndcfg.bottom_outside_gain = 0x1f000;
+    blndcfg.blend_mode          = blend_mode;
 
     mpc->funcs->program_mpcc_blending(mpc, MPC_MPCCID_0, &blndcfg);
 
@@ -1165,9 +1259,8 @@ void vpe10_create_stream_ops_config(struct vpe_priv *vpe_priv, uint32_t pipe_idx
 #define VPE10_GENERAL_VPE_DESC_SIZE                144   // 4 * (4 + (2 * MAX_NUM_SAVED_CONFIG))
 #define VPE10_GENERAL_EMB_USAGE_FRAME_SHARED       6000  // currently max 4804 is recorded
 #define VPE10_GENERAL_EMB_USAGE_3DLUT_FRAME_SHARED 40960 // currently max 35192 is recorded
-#define VPE10_GENERAL_EMB_USAGE_BG_SHARED          3600 // currently max 52 + 128 + 1356 +1020 +92 + 60 + 116 = 2824 is recorded
-#define VPE10_GENERAL_EMB_USAGE_SEG_NON_SHARED                                                     \
-    240 // segment specific config + plane descripor size. currently max 92 + 72 = 164 is recorded.
+#define VPE10_GENERAL_EMB_USAGE_BG_SHARED          5000
+#define VPE10_GENERAL_EMB_USAGE_SEG_NON_SHARED     300
 
 void vpe10_get_bufs_req(struct vpe_priv *vpe_priv, struct vpe_bufs_req *req)
 {
@@ -1195,8 +1288,9 @@ void vpe10_get_bufs_req(struct vpe_priv *vpe_priv, struct vpe_bufs_req *req)
         // just the segment specific config size is added
         if (cmd_info->ops == VPE_CMD_OPS_COMPOSITING) {
             if (stream_idx != cmd_info->inputs[0].stream_idx) {
-                emb_req    = cmd_info->tm_enabled ? VPE10_GENERAL_EMB_USAGE_3DLUT_FRAME_SHARED
-                                                  : VPE10_GENERAL_EMB_USAGE_FRAME_SHARED;
+                emb_req    = (cmd_info->lut3d_type == LUT3D_TYPE_CPU)
+                                 ? VPE10_GENERAL_EMB_USAGE_3DLUT_FRAME_SHARED
+                                 : VPE10_GENERAL_EMB_USAGE_FRAME_SHARED;
                 stream_idx = cmd_info->inputs[0].stream_idx;
             } else {
                 emb_req = VPE10_GENERAL_EMB_USAGE_SEG_NON_SHARED;
@@ -1218,6 +1312,8 @@ void vpe10_get_bufs_req(struct vpe_priv *vpe_priv, struct vpe_bufs_req *req)
 
         req->emb_buf_size += emb_req;
     }
+
+    req->cmd_buf_size += VPE_PREDICATION_CMD_SIZE;
 }
 
 enum vpe_status vpe10_check_mirror_rotation_support(const struct vpe_stream *stream)
@@ -1374,6 +1470,8 @@ bool vpe10_validate_cached_param(struct vpe_priv *vpe_priv, const struct vpe_bui
 
     for (i = 0; i < vpe_priv->num_input_streams; i++) {
         struct vpe_stream stream = param->streams[i];
+        struct vpe_rect  *src_rect = &stream.scaling_info.src_rect;
+        struct vpe_rect  *dst_rect = &stream.scaling_info.dst_rect;
 
         vpe_clip_stream(
             &stream.scaling_info.src_rect, &stream.scaling_info.dst_rect, &param->target_rect);
@@ -1488,6 +1586,33 @@ const struct vpe_caps *vpe10_get_capability(void)
     return &caps;
 }
 
+enum vpe_status vpe10_check_alpha_fill_support(struct vpe *vpe, const struct vpe_build_param *param)
+{
+    struct vpe_priv *vpe_priv = container_of(vpe, struct vpe_priv, pub);
+    enum vpe_status  status   = VPE_STATUS_NOT_SUPPORTED;
+
+    switch (param->alpha_mode) {
+    case VPE_ALPHA_OPAQUE:
+        if (vpe_priv->pub.caps->alpha_fill_caps.opaque)
+            status = VPE_STATUS_OK;
+        break;
+    case VPE_ALPHA_BGCOLOR:
+        if (vpe_priv->pub.caps->alpha_fill_caps.bg_color)
+            status = VPE_STATUS_OK;
+        break;
+    case VPE_ALPHA_DESTINATION:
+        if (vpe_priv->pub.caps->alpha_fill_caps.destination)
+            status = VPE_STATUS_OK;
+        break;
+    case VPE_ALPHA_SOURCE_STREAM:
+        if (vpe_priv->pub.caps->alpha_fill_caps.source_stream)
+            status = VPE_STATUS_OK;
+        break;
+    }
+
+    return status;
+}
+
 void vpe10_setup_check_funcs(struct vpe_check_support_funcs *funcs)
 {
     funcs->check_input_format             = vpe10_check_input_format;
@@ -1496,4 +1621,9 @@ void vpe10_setup_check_funcs(struct vpe_check_support_funcs *funcs)
     funcs->check_output_color_space       = vpe10_check_output_color_space;
     funcs->get_dcc_compression_input_cap  = vpe10_get_dcc_compression_input_cap;
     funcs->get_dcc_compression_output_cap = vpe10_get_dcc_compression_output_cap;
+}
+
+enum vpe_status vpe10_calculate_shaper(struct vpe_priv *vpe_priv, struct stream_ctx *stream_ctx)
+{
+    return vpe_calculate_shaper(vpe_priv, stream_ctx); // calculate shaper data and config
 }

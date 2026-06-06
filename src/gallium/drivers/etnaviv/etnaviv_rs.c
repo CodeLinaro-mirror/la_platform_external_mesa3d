@@ -180,6 +180,10 @@ etna_compile_rs_state(struct etna_context *ctx, struct compiled_rs_state *cs,
       cs->RS_KICKER_INPLACE = rs->tile_count;
    }
    cs->source_ts_valid = rs->source_ts_valid;
+   cs->single_buffer = screen->specs.single_buffer;
+
+   if (cs->single_buffer)
+      assert(!src_multi && !dst_multi);
 }
 
 #define EMIT_STATE(state_name, src_value) \
@@ -244,7 +248,12 @@ etna_submit_rs_state(struct etna_context *ctx,
       /*28   */ EMIT_STATE(RS_FILL_VALUE(2), cs->RS_FILL_VALUE[2]);
       /*29   */ EMIT_STATE(RS_FILL_VALUE(3), cs->RS_FILL_VALUE[3]);
       /*30/31*/ EMIT_STATE(RS_EXTRA_CONFIG, cs->RS_EXTRA_CONFIG);
+
+      if (cs->single_buffer)
+         EMIT_STATE(RS_SINGLE_BUFFER, VIVS_RS_SINGLE_BUFFER_ENABLE);
       /*32/33*/ EMIT_STATE(RS_KICKER, 0xbeebbeeb);
+      if (cs->single_buffer)
+         EMIT_STATE(RS_SINGLE_BUFFER, 0x0);
       etna_coalesce_end(stream, &coalesce);
    } else {
       etna_cmd_stream_reserve(stream, 22);
@@ -284,6 +293,10 @@ etna_rs_gen_clear_cmd(struct etna_context *ctx,
    uint32_t format;
 
    switch (util_format_get_blocksizebits(psurf->format)) {
+   case 8:
+      assert(VIV_FEATURE(screen, ETNA_FEATURE_S8));
+      format = RS_FORMAT_S8;
+      break;
    case 16:
       format = RS_FORMAT_A4R4G4B4;
       break;
@@ -447,7 +460,7 @@ etna_blit_clear_zs_rs(struct pipe_context *pctx, struct pipe_surface *dst,
       /* If the level has valid TS state we need to flush it, as the regular
        * clear will not update the state and we must therefore invalidate it. */
       etna_copy_resource(pctx, &dst_res->base, &dst_res->base,
-                         dst->level, dst->level);
+                         dst->level, dst->level, false);
 
       etna_rs_gen_clear_cmd(ctx, dst, dst_res, new_clear_value, new_clear_bits, &rs_state);
 
@@ -463,7 +476,9 @@ etna_blit_clear_zs_rs(struct pipe_context *pctx, struct pipe_surface *dst,
 }
 
 static void
-etna_clear_rs(struct pipe_context *pctx, unsigned buffers, const struct pipe_scissor_state *scissor_state,
+etna_clear_rs(struct pipe_context *pctx, unsigned buffers,
+           uint32_t color_clear_mask, uint8_t stencil_clear_mask,
+           const struct pipe_scissor_state *scissor_state,
            const union pipe_color_union *color, double depth, unsigned stencil)
 {
    struct etna_context *ctx = etna_context(pctx);
@@ -485,6 +500,9 @@ etna_clear_rs(struct pipe_context *pctx, unsigned buffers, const struct pipe_sci
          struct pipe_surface *psurf = &ctx->framebuffer_s.cbufs[idx];
 
          if (!psurf->texture)
+            continue;
+
+         if (!(buffers & (PIPE_CLEAR_COLOR0 << idx)))
             continue;
 
          if (etna_resource_get_render_compatible(pctx, psurf->texture)->levels[psurf->level].ts_size)
@@ -511,6 +529,9 @@ etna_clear_rs(struct pipe_context *pctx, unsigned buffers, const struct pipe_sci
          struct pipe_surface *psurf = &ctx->framebuffer_s.cbufs[idx];
 
          if (!psurf->texture)
+            continue;
+
+         if (!(buffers & (PIPE_CLEAR_COLOR0 << idx)))
             continue;
 
          etna_blit_clear_color_rs(pctx, idx, color, use_ts);
@@ -792,7 +813,8 @@ etna_try_rs_blit(struct pipe_context *pctx,
    /* Flush destination, as the blit will invalidate any pending TS changes. */
    if (dst != src && etna_resource_level_needs_flush(dst_lev))
       etna_copy_resource(pctx, &dst->base, &dst->base,
-                         blit_info->dst.level, blit_info->dst.level);
+                         blit_info->dst.level, blit_info->dst.level,
+                         false);
 
    /* Always flush color and depth cache together before resolving. This makes
     * sure that all previous cache content written by the PE is flushed out
@@ -862,7 +884,12 @@ etna_try_rs_blit(struct pipe_context *pctx,
       .dest_padded_height = dst_lev->padded_height,
       .downsample_x = downsample_x,
       .downsample_y = downsample_y,
-      .swap_rb = translate_rb_src_dst_swap(src->base.format, dst->base.format),
+      /* Swap R<->B when requested by the caller (shared resource flush) or
+       * for transfer blits of RB_SWAP formats on non-shared resources. */
+      .swap_rb = ctx->blit_rb_swap ||
+                 (ctx->in_transfer_blit &&
+                  translate_pe_format_rb_swap(blit_info->src.format) &&
+                  !src->shared && !dst->shared),
       .dither = {0xffffffff, 0xffffffff}, // XXX dither when going from 24 to 16 bit?
       .clear_mode = VIVS_RS_CLEAR_CONTROL_MODE_DISABLED,
       .width = width,

@@ -38,25 +38,31 @@
 #include <sys/sysmacros.h>
 #endif
 
-#include "v3dv_private.h"
+#include "v3dv_device.h"
+#include "v3dv_cmd_buffer.h"
+#include "v3dv_image.h"
+#include "v3dv_entrypoints.h"
+#include "v3dv_version_dispatch.h"
 
-#include "common/v3d_debug.h"
-
-#include "compiler/v3d_compiler.h"
-
-#include "drm-uapi/v3d_drm.h"
 #include "vk_android.h"
 #include "vk_drm_syncobj.h"
 #include "vk_util.h"
 #include "git_sha1.h"
 
 #include "util/build_id.h"
+#include "util/disk_cache.h"
+#include "util/driconf.h"
 #include "util/os_file.h"
 #include "util/u_debug.h"
 #include "util/format/u_format.h"
+#include "perfcntrs/v3d_perfcntrs.h"
+#include "vk_shader_module.h"
+#include "vk_format.h"
+#include "vk_ycbcr_conversion.h"
+
+#include <sys/stat.h>
 
 #if DETECT_OS_ANDROID
-#include "vk_android.h"
 #include <vndk/hardware_buffer.h>
 #include "util/u_gralloc/u_gralloc.h"
 #endif
@@ -70,6 +76,9 @@
 #ifdef VK_USE_PLATFORM_WAYLAND_KHR
 #include <wayland-client.h>
 #endif
+
+#define V3D_VERSION 42
+#include "v3dv_format_table.h"
 
 #define V3DV_API_VERSION VK_MAKE_VERSION(1, 3, VK_HEADER_VERSION)
 
@@ -111,6 +120,7 @@ static const struct vk_instance_extension_table instance_extensions = {
 #ifdef V3DV_USE_WSI_PLATFORM
    .KHR_get_surface_capabilities2       = true,
    .KHR_surface                         = true,
+   .KHR_surface_maintenance1            = true,
    .KHR_surface_protected_capabilities  = true,
    .EXT_surface_maintenance1            = true,
    .EXT_swapchain_colorspace            = true,
@@ -166,6 +176,7 @@ get_device_extensions(const struct v3dv_physical_device *device,
       .KHR_load_store_op_none               = true,
       .KHR_performance_query                = device->caps.perfmon,
       .KHR_relaxed_block_layout             = true,
+      .KHR_robustness2                      = true,
       .KHR_maintenance1                     = true,
       .KHR_maintenance2                     = true,
       .KHR_maintenance3                     = true,
@@ -178,6 +189,7 @@ get_device_extensions(const struct v3dv_physical_device *device,
       .KHR_shader_float_controls            = true,
       .KHR_shader_non_semantic_info         = true,
       .KHR_shader_relaxed_extended_instruction = true,
+      .KHR_shader_subgroup_extended_types   = true,
       .KHR_sampler_mirror_clamp_to_edge     = true,
       .KHR_sampler_ycbcr_conversion         = true,
       .KHR_spirv_1_4                        = true,
@@ -190,9 +202,12 @@ get_device_extensions(const struct v3dv_physical_device *device,
       .KHR_workgroup_memory_explicit_layout = true,
 #ifdef V3DV_USE_WSI_PLATFORM
       .KHR_swapchain                        = true,
+      .KHR_swapchain_maintenance1           = true,
       .KHR_swapchain_mutable_format         = true,
       .KHR_incremental_present              = true,
+      .KHR_present_id                       = true,
       .KHR_present_id2                      = true,
+      .KHR_present_wait                     = true,
       .KHR_present_wait2                    = true,
 #endif
       .KHR_variable_pointers                = true,
@@ -212,6 +227,9 @@ get_device_extensions(const struct v3dv_physical_device *device,
       .EXT_extended_dynamic_state           = true,
       .EXT_extended_dynamic_state2          = true,
       .EXT_external_memory_dma_buf          = true,
+#ifdef V3DV_USE_WSI_PLATFORM
+      .EXT_hdr_metadata                     = true,
+#endif
       .EXT_host_query_reset                 = true,
       .EXT_image_drm_format_modifier        = true,
       .EXT_image_robustness                 = true,
@@ -223,6 +241,7 @@ get_device_extensions(const struct v3dv_physical_device *device,
       .EXT_pipeline_creation_cache_control  = true,
       .EXT_pipeline_creation_feedback       = true,
       .EXT_pipeline_robustness              = true,
+      .EXT_robustness2                      = true,
       .EXT_primitive_topology_list_restart  = true,
       .EXT_private_data                     = true,
       .EXT_provoking_vertex                 = true,
@@ -398,6 +417,9 @@ get_features(const struct v3dv_physical_device *physical_device,
       .shaderZeroInitializeWorkgroupMemory = true,
       .synchronization2 = true,
       .robustImageAccess = true,
+      .robustBufferAccess2 = false,
+      .robustImageAccess2 = true,
+      .nullDescriptor = false,
       .shaderIntegerDotProduct = true,
 
       /* VK_EXT_4444_formats */
@@ -508,8 +530,20 @@ get_features(const struct v3dv_physical_device *physical_device,
       .maintenance5 = true,
 
 #ifdef V3DV_USE_WSI_PLATFORM
-      /* VK_EXT_swapchain_maintenance1 */
+      /* VK_KHR_swapchain_maintenance1 */
       .swapchainMaintenance1 = true,
+
+      /* VK_KHR_present_id */
+      .presentId = true,
+
+      /* VK_KHR_present_id2 */
+      .presentId2 = true,
+
+      /* VK_KHR_present_wait */
+      .presentWait = true,
+
+      /* VK_KHR_present_wait2 */
+      .presentWait2 = true,
 #endif
 
       /* VK_KHR_shader_relaxed_extended_instruction */
@@ -533,6 +567,40 @@ v3dv_EnumerateInstanceExtensionProperties(const char *pLayerName,
 static VkResult enumerate_devices(struct vk_instance *vk_instance);
 
 static void destroy_physical_device(struct vk_physical_device *device);
+
+enum v3dv_pipeline_cache_flags {
+   V3DV_PIPELINE_CACHE_FULL = 1 << 0,
+   V3DV_PIPELINE_CACHE_NO_DEFAULT = 1 << 1,
+   V3DV_PIPELINE_CACHE_NO_META = 1 << 2,
+   V3DV_PIPELINE_CACHE_OFF = 1 << 3,
+};
+
+static const struct debug_control v3dv_pipeline_cache_control[] = {
+   { "full", V3DV_PIPELINE_CACHE_FULL },
+   { "no-default-cache", V3DV_PIPELINE_CACHE_NO_DEFAULT },
+   { "no-meta-cache", V3DV_PIPELINE_CACHE_NO_META },
+   { "off", V3DV_PIPELINE_CACHE_OFF },
+   { NULL, 0 },
+};
+
+static const driOptionDescription v3dv_dri_options[] = {
+   DRI_CONF_SECTION_PERFORMANCE
+      DRI_CONF_VK_X11_OVERRIDE_MIN_IMAGE_COUNT(0)
+      DRI_CONF_VK_X11_STRICT_IMAGE_COUNT(false)
+      DRI_CONF_VK_X11_ENSURE_MIN_IMAGE_COUNT(false)
+      DRI_CONF_VK_XWAYLAND_WAIT_READY(true)
+   DRI_CONF_SECTION_END
+};
+
+static void
+v3dv_init_dri_options(struct v3dv_instance *instance)
+{
+   driParseOptionInfo(&instance->available_dri_options, v3dv_dri_options,
+                      ARRAY_SIZE(v3dv_dri_options));
+   driParseConfigFiles(&instance->dri_options, &instance->available_dri_options, 0, "v3dv", NULL, NULL,
+                       instance->vk.app_info.app_name, instance->vk.app_info.app_version,
+                       instance->vk.app_info.engine_name, instance->vk.app_info.engine_version);
+}
 
 VKAPI_ATTR VkResult VKAPI_CALL
 v3dv_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
@@ -574,28 +642,26 @@ v3dv_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
    instance->vk.physical_devices.destroy = destroy_physical_device;
 
    /* We start with the default values for the pipeline_cache envvars.
-    *
-    * FIXME: with so many options now, perhaps we could use parse_debug_string
     */
    instance->pipeline_cache_enabled = true;
    instance->default_pipeline_cache_enabled = true;
    instance->meta_cache_enabled = true;
-   const char *pipeline_cache_str = getenv("V3DV_ENABLE_PIPELINE_CACHE");
-   if (pipeline_cache_str != NULL) {
-      if (strncmp(pipeline_cache_str, "full", 4) == 0) {
-         /* nothing to do, just to filter correct values */
-      } else if (strncmp(pipeline_cache_str, "no-default-cache", 16) == 0) {
-         instance->default_pipeline_cache_enabled = false;
-      } else if (strncmp(pipeline_cache_str, "no-meta-cache", 13) == 0) {
-         instance->meta_cache_enabled = false;
-      } else if (strncmp(pipeline_cache_str, "off", 3) == 0) {
-         instance->pipeline_cache_enabled = false;
-         instance->default_pipeline_cache_enabled = false;
-         instance->meta_cache_enabled = false;
-      } else {
-         mesa_loge("Wrong value for envvar V3DV_ENABLE_PIPELINE_CACHE. "
-                   "Allowed values are: full, no-default-cache, no-meta-cache, off\n");
-      }
+   const char *pipeline_cache_str = os_get_option("V3DV_ENABLE_PIPELINE_CACHE");
+   uint64_t pipeline_cache_flags =
+      parse_debug_string(pipeline_cache_str, v3dv_pipeline_cache_control);
+   if (pipeline_cache_str != NULL && pipeline_cache_flags == 0) {
+      mesa_loge("Wrong value for envvar V3DV_ENABLE_PIPELINE_CACHE. "
+                "Allowed values are: full, no-default-cache, no-meta-cache, off\n");
+   } else if (pipeline_cache_flags & V3DV_PIPELINE_CACHE_OFF) {
+      instance->pipeline_cache_enabled = false;
+      instance->default_pipeline_cache_enabled = false;
+      instance->meta_cache_enabled = false;
+   } else if (pipeline_cache_flags & V3DV_PIPELINE_CACHE_NO_DEFAULT) {
+      instance->default_pipeline_cache_enabled = false;
+   } else if (pipeline_cache_flags & V3DV_PIPELINE_CACHE_NO_META) {
+      instance->meta_cache_enabled = false;
+   } else if (pipeline_cache_flags & V3DV_PIPELINE_CACHE_FULL) {
+      /* nothing to do, just to filter correct values */
    }
 
    if (instance->pipeline_cache_enabled == false) {
@@ -613,6 +679,8 @@ v3dv_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
 
 
    VG(VALGRIND_CREATE_MEMPOOL(instance, 0, false));
+
+   v3dv_init_dri_options(instance);
 
    *pInstance = v3dv_instance_to_handle(instance);
 
@@ -673,6 +741,9 @@ v3dv_DestroyInstance(VkInstance _instance,
       return;
 
    VG(VALGRIND_DESTROY_MEMPOOL(instance));
+
+   driDestroyOptionCache(&instance->dri_options);
+   driDestroyOptionInfo(&instance->available_dri_options);
 
    vk_instance_finish(&instance->vk);
    vk_free(&instance->vk.alloc, instance);
@@ -759,29 +830,29 @@ init_uuids(struct v3dv_physical_device *device)
    }
 
    unsigned build_id_len = build_id_length(note);
-   if (build_id_len < 20) {
+   if (build_id_len < BUILD_ID_EXPECTED_HASH_LENGTH) {
       return vk_errorf(device->vk.instance,
                        VK_ERROR_INITIALIZATION_FAILED,
                        "build-id too short.  It needs to be a SHA");
    }
 
-   memcpy(device->driver_build_sha1, build_id_data(note), 20);
+   copy_build_id_to_sha1(device->driver_build_sha1, note);
 
    uint32_t vendor_id = v3dv_physical_device_vendor_id(device);
    uint32_t device_id = v3dv_physical_device_device_id(device);
 
-   struct mesa_sha1 sha1_ctx;
-   uint8_t sha1[20];
-   STATIC_ASSERT(VK_UUID_SIZE <= sizeof(sha1));
+   blake3_hasher blake3_ctx;
+   uint8_t blake3[BLAKE3_KEY_LEN];
+   STATIC_ASSERT(VK_UUID_SIZE <= sizeof(blake3));
 
    /* The pipeline cache UUID is used for determining when a pipeline cache is
     * invalid.  It needs both a driver build and the PCI ID of the device.
     */
-   _mesa_sha1_init(&sha1_ctx);
-   _mesa_sha1_update(&sha1_ctx, build_id_data(note), build_id_len);
-   _mesa_sha1_update(&sha1_ctx, &device_id, sizeof(device_id));
-   _mesa_sha1_final(&sha1_ctx, sha1);
-   memcpy(device->pipeline_cache_uuid, sha1, VK_UUID_SIZE);
+   _mesa_blake3_init(&blake3_ctx);
+   _mesa_blake3_update(&blake3_ctx, build_id_data(note), build_id_len);
+   _mesa_blake3_update(&blake3_ctx, &device_id, sizeof(device_id));
+   _mesa_blake3_final(&blake3_ctx, blake3);
+   memcpy(device->pipeline_cache_uuid, blake3, VK_UUID_SIZE);
 
    /* The driver UUID is used for determining sharability of images and memory
     * between two Vulkan instances in separate processes.  People who want to
@@ -794,11 +865,11 @@ init_uuids(struct v3dv_physical_device *device)
     * Since we never have more than one device, this doesn't need to be a real
     * UUID.
     */
-   _mesa_sha1_init(&sha1_ctx);
-   _mesa_sha1_update(&sha1_ctx, &vendor_id, sizeof(vendor_id));
-   _mesa_sha1_update(&sha1_ctx, &device_id, sizeof(device_id));
-   _mesa_sha1_final(&sha1_ctx, sha1);
-   memcpy(device->device_uuid, sha1, VK_UUID_SIZE);
+   _mesa_blake3_init(&blake3_ctx);
+   _mesa_blake3_update(&blake3_ctx, &vendor_id, sizeof(vendor_id));
+   _mesa_blake3_update(&blake3_ctx, &device_id, sizeof(device_id));
+   _mesa_blake3_final(&blake3_ctx, blake3);
+   memcpy(device->device_uuid, blake3, VK_UUID_SIZE);
 
    return VK_SUCCESS;
 }
@@ -807,8 +878,8 @@ static void
 v3dv_physical_device_init_disk_cache(struct v3dv_physical_device *device)
 {
 #ifdef ENABLE_SHADER_CACHE
-   char timestamp[41];
-   _mesa_sha1_format(timestamp, device->driver_build_sha1);
+   char timestamp[BLAKE3_HEX_LEN];
+   _mesa_blake3_format(timestamp, device->driver_build_sha1);
 
    assert(device->name);
    device->disk_cache = disk_cache_create(device->name, timestamp, v3d_mesa_debug);
@@ -836,6 +907,7 @@ get_device_properties(const struct v3dv_physical_device *device,
    const float v3d_point_line_granularity = 2.0f / (1 << V3D_COORD_SHIFT);
    const uint32_t max_fb_size = V3D_MAX_IMAGE_DIMENSION;
 
+   /* Note: update nir_shader_compiler_options.max_samples when changing this. */
    const VkSampleCountFlags supported_sample_counts =
       VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
 
@@ -866,7 +938,8 @@ get_device_properties(const struct v3dv_physical_device *device,
                       VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
                       VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT |
                       VK_SUBGROUP_FEATURE_VOTE_BIT |
-                      VK_SUBGROUP_FEATURE_QUAD_BIT;
+                      VK_SUBGROUP_FEATURE_QUAD_BIT |
+                      VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
    }
 
    /* FIXME: this will probably require an in-depth review */
@@ -941,17 +1014,19 @@ get_device_properties(const struct v3dv_physical_device *device,
 
       /* Fragment limits */
       .maxFragmentInputComponents               = max_varying_components,
-      .maxFragmentOutputAttachments             = 4,
+      .maxFragmentOutputAttachments             = max_rts,
       .maxFragmentDualSrcAttachments            = 1,
       .maxFragmentCombinedOutputResources       = max_rts +
                                                   MAX_STORAGE_BUFFERS +
                                                   MAX_STORAGE_IMAGES,
 
       /* Compute limits */
-      .maxComputeSharedMemorySize               = 16384,
+      .maxComputeSharedMemorySize               = 32u * 1024u,
       .maxComputeWorkGroupCount                 = { 65535, 65535, 65535 },
-      .maxComputeWorkGroupInvocations           = 256,
-      .maxComputeWorkGroupSize                  = { 256, 256, 256 },
+      .maxComputeWorkGroupInvocations           = V3D_MAX_CSD_WG_SIZE,
+      .maxComputeWorkGroupSize                  = { V3D_MAX_CSD_WG_SIZE,
+                                                    V3D_MAX_CSD_WG_SIZE,
+                                                    V3D_MAX_CSD_WG_SIZE },
 
       .subPixelPrecisionBits                    = V3D_COORD_SHIFT,
       .subTexelPrecisionBits                    = 8,
@@ -1120,12 +1195,14 @@ get_device_properties(const struct v3dv_physical_device *device,
       .storageTexelBufferOffsetSingleTexelAlignment = false,
       .uniformTexelBufferOffsetAlignmentBytes = V3D_TMU_TEXEL_ALIGN,
       .uniformTexelBufferOffsetSingleTexelAlignment = false,
-      /* No native acceleration for integer dot product. We use NIR lowering. */
+      /* V3D 7.1+ has native v8dot instructions for 4x8-bit packed dot
+       * products (unsigned, signed, mixed signedness).
+       */
       .integerDotProduct8BitUnsignedAccelerated = false,
       .integerDotProduct8BitMixedSignednessAccelerated = false,
-      .integerDotProduct4x8BitPackedUnsignedAccelerated = false,
-      .integerDotProduct4x8BitPackedSignedAccelerated = false,
-      .integerDotProduct4x8BitPackedMixedSignednessAccelerated = false,
+      .integerDotProduct4x8BitPackedUnsignedAccelerated = device->devinfo.ver >= 71,
+      .integerDotProduct4x8BitPackedSignedAccelerated = device->devinfo.ver >= 71,
+      .integerDotProduct4x8BitPackedMixedSignednessAccelerated = device->devinfo.ver >= 71,
       .integerDotProduct16BitUnsignedAccelerated = false,
       .integerDotProduct16BitSignedAccelerated = false,
       .integerDotProduct16BitMixedSignednessAccelerated = false,
@@ -1192,6 +1269,10 @@ get_device_properties(const struct v3dv_physical_device *device,
       .defaultRobustnessImages =
             VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DEVICE_DEFAULT_EXT,
 
+      /* VK_EXT_robustness2 */
+      .robustStorageBufferAccessSizeAlignment = 1,
+      .robustUniformBufferAccessSizeAlignment = 1,
+
       /* VkPhysicalDeviceMultiDrawPropertiesEXT */
       .maxMultiDrawCount = 2048,
 
@@ -1202,7 +1283,7 @@ get_device_properties(const struct v3dv_physical_device *device,
       /* VK_EXT_subgroup_size_control */
       .minSubgroupSize = V3D_CHANNELS,
       .maxSubgroupSize = V3D_CHANNELS,
-      .maxComputeWorkgroupSubgroups = 16, /* 256 / 16 */
+      .maxComputeWorkgroupSubgroups = V3D_MAX_CSD_WG_SIZE / V3D_CHANNELS,
       .requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT,
 
       /* VK_KHR_maintenance5 */
@@ -1242,7 +1323,8 @@ get_device_properties(const struct v3dv_physical_device *device,
 
 static VkResult
 create_physical_device(struct v3dv_instance *instance,
-                       int32_t render_fd, int32_t primary_fd)
+                       int32_t primary_fd, int32_t render_fd,
+                       int32_t display_fd)
 {
    VkResult result = VK_SUCCESS;
 
@@ -1266,17 +1348,13 @@ create_physical_device(struct v3dv_instance *instance,
       goto fail;
 
    struct stat primary_stat = {0}, render_stat = {0};
-
-   device->has_primary = primary_fd >= 0;
-   if (device->has_primary) {
-      if (fstat(primary_fd, &primary_stat) != 0) {
-         result = vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
-                            "failed to stat DRM primary node");
-         goto fail;
-      }
-
-      device->primary_devid = primary_stat.st_rdev;
+   if (fstat(primary_fd, &primary_stat) != 0) {
+      result = vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
+                         "failed to stat DRM primary node");
+      goto fail;
    }
+   device->has_primary = true;
+   device->primary_devid = primary_stat.st_rdev;
 
    if (fstat(render_fd, &render_stat) != 0) {
       result = vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
@@ -1291,8 +1369,9 @@ create_physical_device(struct v3dv_instance *instance,
    device->sim_file = v3d_simulator_init(render_fd);
 #endif
 
+   device->primary_fd = primary_fd;
    device->render_fd = render_fd;
-   device->display_fd = primary_fd;
+   device->display_fd = display_fd;
 
    if (!v3d_get_device_info(device->render_fd, &device->devinfo, &v3d_ioctl)) {
       result = vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
@@ -1376,11 +1455,6 @@ create_physical_device(struct v3dv_instance *instance,
     */
    device->drm_syncobj_type.features &= ~VK_SYNC_FEATURE_TIMELINE;
 
-   /* Multiwait is required for emulated timeline semaphores and is supported
-    * by the v3d kernel interface.
-    */
-   device->drm_syncobj_type.features |= VK_SYNC_FEATURE_GPU_MULTI_WAIT;
-
    device->sync_timeline_type =
       vk_sync_timeline_get_type(&device->drm_syncobj_type);
 
@@ -1409,10 +1483,12 @@ fail:
    vk_physical_device_finish(&device->vk);
    vk_free(&instance->vk.alloc, device);
 
-   if (render_fd >= 0)
-      close(render_fd);
    if (primary_fd >= 0)
       close(primary_fd);
+   if (render_fd >= 0)
+      close(render_fd);
+   if (display_fd >= 0)
+      close(display_fd);
 
    return result;
 }
@@ -1541,8 +1617,9 @@ enumerate_devices(struct vk_instance *vk_instance)
 
    VkResult result = VK_SUCCESS;
 
-   int32_t render_fd = -1;
    int32_t primary_fd = -1;
+   int32_t render_fd = -1;
+   int32_t display_fd = -1;
    for (unsigned i = 0; i < (unsigned)max_devices; i++) {
 #if USE_V3D_SIMULATOR
       /* In the simulator, we look for an Intel/AMD render node */
@@ -1551,8 +1628,10 @@ enumerate_devices(struct vk_instance *vk_instance)
            devices[i]->bustype == DRM_BUS_PCI &&
           (devices[i]->deviceinfo.pci->vendor_id == 0x8086 ||
            devices[i]->deviceinfo.pci->vendor_id == 0x1002)) {
-         if (try_device(devices[i]->nodes[DRM_NODE_RENDER], &render_fd, NULL))
+         if (try_device(devices[i]->nodes[DRM_NODE_RENDER], &render_fd, NULL)) {
             try_device(devices[i]->nodes[DRM_NODE_PRIMARY], &primary_fd, NULL);
+            try_device(devices[i]->nodes[DRM_NODE_PRIMARY], &display_fd, NULL);
+         }
       }
 #else
       /* On actual hardware, we should have a gpu device (v3d) and a display
@@ -1565,21 +1644,22 @@ enumerate_devices(struct vk_instance *vk_instance)
          continue;
 
       if ((devices[i]->available_nodes & 1 << DRM_NODE_RENDER)) {
+         try_device(devices[i]->nodes[DRM_NODE_PRIMARY], &primary_fd, "v3d");
          try_device(devices[i]->nodes[DRM_NODE_RENDER], &render_fd, "v3d");
-      } else if (primary_fd == -1 &&
+      } else if (display_fd == -1 &&
                  (devices[i]->available_nodes & 1 << DRM_NODE_PRIMARY)) {
-         try_display_device(instance, devices[i]->nodes[DRM_NODE_PRIMARY], &primary_fd);
+         try_display_device(instance, devices[i]->nodes[DRM_NODE_PRIMARY], &display_fd);
       }
 #endif
 
-      if (render_fd >= 0 && primary_fd >= 0)
+      if (render_fd >= 0 && display_fd >= 0)
          break;
    }
 
-   if (render_fd < 0)
+   if (render_fd < 0 || primary_fd < 0)
       result = VK_ERROR_INCOMPATIBLE_DRIVER;
    else
-      result = create_physical_device(instance, render_fd, primary_fd);
+      result = create_physical_device(instance, primary_fd, render_fd, display_fd);
 
    drmFreeDevices(devices, max_devices);
 
@@ -1605,13 +1685,13 @@ v3dv_physical_device_device_id(const struct v3dv_physical_device *dev)
    }
 }
 
-/* We support exactly one queue family. */
+/* We support multiqueue emulation */
 static const VkQueueFamilyProperties
 v3dv_queue_family_properties = {
    .queueFlags = VK_QUEUE_GRAPHICS_BIT |
                  VK_QUEUE_COMPUTE_BIT |
                  VK_QUEUE_TRANSFER_BIT,
-   .queueCount = 1,
+   .queueCount = V3DV_MAX_QUEUES,
    .timestampValidBits = 64,
    .minImageTransferGranularity = { 1, 1, 1 },
 };
@@ -1762,7 +1842,6 @@ queue_init(struct v3dv_device *device, struct v3dv_queue *queue,
       }
    }
 
-   queue->noop_job = NULL;
    return VK_SUCCESS;
 
 fail_last_job_syncs:
@@ -1775,10 +1854,29 @@ fail_submit_thread:
 static void
 queue_finish(struct v3dv_queue *queue)
 {
-   if (queue->noop_job)
-      v3dv_job_destroy(queue->noop_job);
    destroy_queue_syncs(queue);
    vk_queue_finish(&queue->vk);
+}
+
+VkResult
+v3dv_device_create_noop_job(struct v3dv_device *device)
+{
+   device->noop_job = vk_zalloc(&device->vk.alloc, sizeof(struct v3dv_job), 8,
+                                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (!device->noop_job)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   v3dv_job_init(device->noop_job, V3DV_JOB_TYPE_GPU_CL, device, NULL, -1);
+
+   v3d_X((&device->devinfo), job_emit_noop)(device->noop_job);
+
+   /* We use no-op jobs to signal semaphores/fences. These jobs needs to be
+    * serialized across all hw queues to comply with Vulkan's signal operation
+    * order requirements, which basically require that signal operations occur
+    * in submission order.
+    */
+   device->noop_job->serialize = V3DV_BARRIER_ALL;
+
+   return VK_SUCCESS;
 }
 
 static void
@@ -1812,14 +1910,16 @@ v3dv_CreateDevice(VkPhysicalDevice physicalDevice,
 
    assert(pCreateInfo->sType == VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
 
-   /* Check requested queues (we only expose one queue ) */
-   assert(pCreateInfo->queueCreateInfoCount == 1);
+   /* Check requested queues */
+   uint32_t total_queues = 0;
    for (uint32_t i = 0; i < pCreateInfo->queueCreateInfoCount; i++) {
       assert(pCreateInfo->pQueueCreateInfos[i].queueFamilyIndex == 0);
-      assert(pCreateInfo->pQueueCreateInfos[i].queueCount == 1);
+      assert(pCreateInfo->pQueueCreateInfos[i].queueCount <= V3DV_MAX_QUEUES);
       if (pCreateInfo->pQueueCreateInfos[i].flags != 0)
          return vk_error(instance, VK_ERROR_INITIALIZATION_FAILED);
+      total_queues += pCreateInfo->pQueueCreateInfos[i].queueCount;
    }
+   assert(total_queues <= V3DV_MAX_QUEUES);
 
    device = vk_zalloc2(&physical_device->vk.instance->alloc, pAllocator,
                        sizeof(*device), 8,
@@ -1842,25 +1942,43 @@ v3dv_CreateDevice(VkPhysicalDevice physicalDevice,
    device->instance = instance;
    device->pdevice = physical_device;
 
+   mtx_init(&device->queue_mutex, mtx_plain);
    mtx_init(&device->query_mutex, mtx_plain);
    cnd_init(&device->query_ended);
 
    device->vk.command_buffer_ops = &v3dv_cmd_buffer_ops;
+   device->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
 
    vk_device_set_drm_fd(&device->vk, physical_device->render_fd);
    vk_device_enable_threaded_submit(&device->vk);
 
-   result = queue_init(device, &device->queue,
-                       pCreateInfo->pQueueCreateInfos, 0);
-   if (result != VK_SUCCESS)
-      goto fail;
+   device->queues = vk_zalloc2(&device->vk.alloc, pAllocator,
+                               sizeof(*device->queues) * total_queues, 8,
+                               VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!device->queues) {
+      result = vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto fail_queues_alloc;
+   }
+
+   device->queue_count = 0;
+   for (uint32_t i = 0; i < pCreateInfo->queueCreateInfoCount; i++) {
+      for (uint32_t j = 0; j < pCreateInfo->pQueueCreateInfos[i].queueCount; j++) {
+         result = queue_init(device, &device->queues[device->queue_count],
+                             &pCreateInfo->pQueueCreateInfos[i], j);
+         if (result != VK_SUCCESS)
+            goto fail;
+
+         device->queue_count++;
+      }
+   }
 
    device->devinfo = physical_device->devinfo;
 
    if (device->vk.enabled_features.robustBufferAccess)
       perf_debug("Device created with Robust Buffer Access enabled.\n");
 
-   if (device->vk.enabled_features.robustImageAccess)
+   if (device->vk.enabled_features.robustImageAccess ||
+       device->vk.enabled_features.robustImageAccess2)
       perf_debug("Device created with Robust Image Access enabled.\n");
 
 
@@ -1873,6 +1991,10 @@ v3dv_CreateDevice(VkPhysicalDevice physicalDevice,
                             device->instance->default_pipeline_cache_enabled);
    device->default_attribute_float =
       v3d_X((&device->devinfo), create_default_attribute_values)(device, NULL);
+
+   result = v3dv_device_create_noop_job(device);
+   if (result != VK_SUCCESS)
+      goto fail;
 
    device->device_address_mem_ctx = ralloc_context(NULL);
    util_dynarray_init(&device->device_address_bo_list,
@@ -1897,9 +2019,15 @@ v3dv_CreateDevice(VkPhysicalDevice physicalDevice,
    return VK_SUCCESS;
 
 fail:
+   for (uint32_t i = 0; i < device->queue_count; i++)
+      queue_finish(&device->queues[i]);
+   vk_free2(&device->vk.alloc, pAllocator, device->queues);
+fail_queues_alloc:
    cnd_destroy(&device->query_ended);
    mtx_destroy(&device->query_mutex);
-   queue_finish(&device->queue);
+   mtx_destroy(&device->queue_mutex);
+   if (device->noop_job)
+      v3dv_job_destroy(device->noop_job);
    destroy_device_meta(device);
    v3dv_pipeline_cache_finish(&device->default_pipeline_cache);
    v3dv_event_free_resources(device);
@@ -1917,7 +2045,12 @@ v3dv_DestroyDevice(VkDevice _device,
    V3DV_FROM_HANDLE(v3dv_device, device, _device);
 
    device->vk.dispatch_table.DeviceWaitIdle(_device);
-   queue_finish(&device->queue);
+   for (uint32_t i = 0; i < device->queue_count; i++)
+      queue_finish(&device->queues[i]);
+   vk_free2(&device->vk.alloc, pAllocator, device->queues);
+
+   if (device->noop_job)
+      v3dv_job_destroy(device->noop_job);
 
    v3dv_event_free_resources(device);
    mtx_destroy(&device->events.lock);
@@ -1941,6 +2074,7 @@ v3dv_DestroyDevice(VkDevice _device,
 
    cnd_destroy(&device->query_ended);
    mtx_destroy(&device->query_mutex);
+   mtx_destroy(&device->queue_mutex);
 
    vk_device_finish(&device->vk);
    vk_free2(&device->vk.alloc, pAllocator, device);
@@ -2102,7 +2236,7 @@ device_alloc_for_wsi(struct v3dv_device *device,
 
    int fd;
    err =
-      drmPrimeHandleToFD(display_fd, create_dumb.handle, O_CLOEXEC, &fd);
+      drmPrimeHandleToFD(display_fd, create_dumb.handle, DRM_CLOEXEC | DRM_RDWR, &fd);
    if (err < 0)
       goto fail_export;
 
@@ -2127,9 +2261,7 @@ static void
 device_add_device_address_bo(struct v3dv_device *device,
                                   struct v3dv_bo *bo)
 {
-   util_dynarray_append(&device->device_address_bo_list,
-                        struct v3dv_bo *,
-                        bo);
+   util_dynarray_append(&device->device_address_bo_list, bo);
 }
 
 static void
@@ -2152,8 +2284,11 @@ free_memory(struct v3dv_device *device,
    if (mem->bo->map)
       device_unmap(device, mem);
 
-   if (mem->is_for_device_address)
+   if (mem->is_for_device_address) {
+      mtx_lock(&device->queue_mutex);
       device_remove_device_address_bo(device, mem->bo);
+      mtx_unlock(&device->queue_mutex);
+   }
 
    device_free(device, mem);
 
@@ -2511,17 +2646,35 @@ v3dv_BindImageMemory2(VkDevice _device,
                       const VkBindImageMemoryInfo *pBindInfos)
 {
    for (uint32_t i = 0; i < bindInfoCount; i++) {
-      /* This section is removed by the optimizer for non-ANDROID builds */
+#if DETECT_OS_ANDROID
       V3DV_FROM_HANDLE(v3dv_image, image, pBindInfos[i].image);
-      if (vk_image_is_android_hardware_buffer(&image->vk)) {
+      if (vk_image_is_android_hardware_buffer(&image->vk) ||
+          vk_image_is_android_native_buffer_alias(&image->vk)) {
+         const VkNativeBufferANDROID *anb =
+            vk_find_struct_const(pBindInfos[i].pNext, NATIVE_BUFFER_ANDROID);
+
          V3DV_FROM_HANDLE(v3dv_device, device, _device);
-         V3DV_FROM_HANDLE(v3dv_device_memory, mem, pBindInfos[i].memory);
 
          VkImageDrmFormatModifierExplicitCreateInfoEXT eci;
          VkSubresourceLayout a_plane_layouts[V3DV_MAX_PLANE_COUNT];
-         VkResult result = vk_android_get_ahb_layout(mem->vk.ahardware_buffer,
-                                                     &eci, a_plane_layouts,
-                                                     V3DV_MAX_PLANE_COUNT);
+         VkResult result;
+
+         if (vk_image_is_android_native_buffer_alias(&image->vk)) {
+            assert(anb && image->vk.android_deferred_create_info);
+            VkNativeBufferANDROID local_anb = *anb;
+            local_anb.pNext = image->vk.android_deferred_create_info->pNext;
+            image->vk.android_deferred_create_info->pNext = &local_anb;
+
+            result = vk_android_get_anb_layout(image->vk.android_deferred_create_info,
+                                               &eci, a_plane_layouts, V3DV_MAX_PLANE_COUNT);
+            image->vk.android_deferred_create_info->pNext = NULL;
+         } else {
+            V3DV_FROM_HANDLE(v3dv_device_memory, mem, pBindInfos[i].memory);
+            result = vk_android_get_ahb_layout(mem->vk.ahardware_buffer,
+                                               &eci, a_plane_layouts,
+                                               V3DV_MAX_PLANE_COUNT);
+         }
+
          if (result != VK_SUCCESS)
             return result;
 
@@ -2530,7 +2683,21 @@ v3dv_BindImageMemory2(VkDevice _device,
                                            /* disjoint = */ false, &eci);
          if (result != VK_SUCCESS)
             return result;
+
+         if (vk_image_is_android_native_buffer_alias(&image->vk)) {
+            result = vk_android_import_anb_memory(&device->vk, &image->vk, anb,
+                                                  &device->vk.alloc);
+            if (result != VK_SUCCESS)
+               return result;
+
+            VkBindImageMemoryInfo local_bind = pBindInfos[i];
+            local_bind.memory = image->vk.anb_memory;
+            local_bind.memoryOffset = 0;
+            bind_image_memory(&local_bind);
+            continue;
+         }
       }
+#endif
 
       const VkBindImageMemorySwapchainInfoKHR *swapchain_info =
          vk_find_struct_const(pBindInfos[i].pNext,
@@ -2915,7 +3082,7 @@ v3dv_GetMemoryFdKHR(VkDevice _device,
    int fd, ret;
    ret = drmPrimeHandleToFD(device->pdevice->render_fd,
                             mem->bo->handle,
-                            DRM_CLOEXEC, &fd);
+                            DRM_CLOEXEC | DRM_RDWR, &fd);
    if (ret)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 

@@ -201,6 +201,9 @@ set_io_mask(nir_shader *shader, nir_variable *var, int offset, int len,
          if (shader->info.stage == MESA_SHADER_FRAGMENT &&
              !is_output_read && var->data.index == 1)
             shader->info.fs.color_is_dual_source = true;
+
+         if (var->data.per_view)
+            shader->info.per_view_outputs |= bitfield;
       }
    }
 }
@@ -364,6 +367,10 @@ nir_intrinsic_writes_external_memory(const nir_intrinsic_instr *instr)
    case nir_intrinsic_image_deref_store_raw_intel:
    case nir_intrinsic_image_store:
    case nir_intrinsic_image_store_raw_intel:
+   case nir_intrinsic_image_heap_atomic:
+   case nir_intrinsic_image_heap_atomic_swap:
+   case nir_intrinsic_image_heap_store:
+   case nir_intrinsic_image_heap_store_raw_intel:
    case nir_intrinsic_ssbo_atomic:
    case nir_intrinsic_ssbo_atomic_swap:
    case nir_intrinsic_ssbo_atomic_ir3:
@@ -414,20 +421,21 @@ intrinsic_is_bindless(nir_intrinsic_instr *instr)
 }
 
 static void
-gather_intrinsic_info(nir_intrinsic_instr *instr, nir_shader *shader,
-                      void *dead_ctx)
+gather_intrinsic_info(nir_intrinsic_instr *instr, nir_shader *shader)
 {
    uint64_t slot_mask = 0;
    uint16_t slot_mask_16bit = 0;
    bool is_patch_special = false;
+   bool is_per_view = false;
 
-   if (nir_intrinsic_infos[instr->intrinsic].index_map[NIR_INTRINSIC_IO_SEMANTICS] > 0) {
+   if (nir_intrinsic_has_io_semantics(instr)) {
       nir_io_semantics semantics = nir_intrinsic_io_semantics(instr);
 
       is_patch_special = semantics.location == VARYING_SLOT_TESS_LEVEL_INNER ||
                          semantics.location == VARYING_SLOT_TESS_LEVEL_OUTER ||
                          semantics.location == VARYING_SLOT_BOUNDING_BOX0 ||
                          semantics.location == VARYING_SLOT_BOUNDING_BOX1;
+      is_per_view = semantics.per_view;
 
       if (semantics.location >= VARYING_SLOT_PATCH0 &&
           semantics.location <= VARYING_SLOT_PATCH31) {
@@ -515,6 +523,9 @@ gather_intrinsic_info(nir_intrinsic_instr *instr, nir_shader *shader,
       }
       if (nir_intrinsic_writes_external_memory(instr))
          shader->info.writes_memory = true;
+      if (shader->info.stage == MESA_SHADER_FRAGMENT &&
+          nir_deref_mode_is_one_of(deref, nir_var_any_pixel_local))
+         shader->info.fs.accesses_pixel_local_storage = true;
       break;
    }
    case nir_intrinsic_image_deref_load:
@@ -532,7 +543,9 @@ gather_intrinsic_info(nir_intrinsic_instr *instr, nir_shader *shader,
    }
 
    case nir_intrinsic_bindless_image_load:
-   case nir_intrinsic_bindless_image_sparse_load: {
+   case nir_intrinsic_bindless_image_sparse_load:
+   case nir_intrinsic_image_heap_load:
+   case nir_intrinsic_image_heap_sparse_load: {
       enum glsl_sampler_dim dim = nir_intrinsic_image_dim(instr);
       if (dim != GLSL_SAMPLER_DIM_SUBPASS &&
           dim != GLSL_SAMPLER_DIM_SUBPASS_MS)
@@ -573,12 +586,32 @@ gather_intrinsic_info(nir_intrinsic_instr *instr, nir_shader *shader,
          else
             shader->info.tess.tcs_cross_invocation_inputs_read |= slot_mask;
       }
+
+      if (shader->info.stage == MESA_SHADER_FRAGMENT &&
+          instr->intrinsic == nir_intrinsic_load_interpolated_input) {
+         nir_intrinsic_instr *bary = nir_src_as_intrinsic(instr->src[0]);
+
+         if (bary && nir_intrinsic_has_interp_mode(bary)) {
+            enum glsl_interp_mode mode = nir_intrinsic_interp_mode(bary);
+
+            if (mode == INTERP_MODE_NOPERSPECTIVE)
+               shader->info.linear_varyings |= slot_mask;
+            else
+               shader->info.perspective_varyings |= slot_mask;
+         } else {
+            /* If the driver is lowering barycentrics, we can't recover the
+             * interpolation qualifiers. Bail.
+             */
+            shader->info.known_interpolation_qualifiers = false;
+         }
+      }
       break;
 
    case nir_intrinsic_load_output:
    case nir_intrinsic_load_per_vertex_output:
    case nir_intrinsic_load_per_view_output:
    case nir_intrinsic_load_per_primitive_output:
+   case nir_intrinsic_load_pixel_local:
       if (shader->info.stage == MESA_SHADER_TESS_CTRL &&
           instr->intrinsic == nir_intrinsic_load_output &&
           !is_patch_special) {
@@ -607,14 +640,22 @@ gather_intrinsic_info(nir_intrinsic_instr *instr, nir_shader *shader,
          shader->info.mesh.ms_cross_invocation_output_access |= slot_mask;
 
       if (shader->info.stage == MESA_SHADER_FRAGMENT &&
+          instr->intrinsic == nir_intrinsic_load_pixel_local)
+         shader->info.fs.accesses_pixel_local_storage = true;
+
+      if (shader->info.stage == MESA_SHADER_FRAGMENT &&
           nir_intrinsic_io_semantics(instr).fb_fetch_output)
          shader->info.fs.uses_fbfetch_output = true;
+
+      if (is_per_view)
+         shader->info.per_view_outputs |= slot_mask;
       break;
 
    case nir_intrinsic_store_output:
    case nir_intrinsic_store_per_vertex_output:
    case nir_intrinsic_store_per_view_output:
    case nir_intrinsic_store_per_primitive_output:
+   case nir_intrinsic_store_pixel_local:
       if (shader->info.stage == MESA_SHADER_TESS_CTRL &&
           instr->intrinsic == nir_intrinsic_store_output &&
           !is_patch_special) {
@@ -654,13 +695,15 @@ gather_intrinsic_info(nir_intrinsic_instr *instr, nir_shader *shader,
       if (shader->info.stage == MESA_SHADER_FRAGMENT &&
           nir_intrinsic_io_semantics(instr).dual_source_blend_index)
          shader->info.fs.color_is_dual_source = true;
+
+      if (shader->info.stage == MESA_SHADER_FRAGMENT &&
+          instr->intrinsic == nir_intrinsic_store_pixel_local)
+         shader->info.fs.accesses_pixel_local_storage = true;
+
+      if (is_per_view)
+         shader->info.per_view_outputs |= slot_mask;
       break;
 
-   case nir_intrinsic_load_color0:
-   case nir_intrinsic_load_color1:
-      shader->info.inputs_read |=
-         BITFIELD64_BIT(VARYING_SLOT_COL0 << (instr->intrinsic == nir_intrinsic_load_color1));
-      FALLTHROUGH;
    case nir_intrinsic_load_subgroup_size:
    case nir_intrinsic_load_subgroup_invocation:
    case nir_intrinsic_load_subgroup_eq_mask:
@@ -681,8 +724,10 @@ gather_intrinsic_info(nir_intrinsic_instr *instr, nir_shader *shader,
    case nir_intrinsic_load_invocation_id:
    case nir_intrinsic_load_frag_coord:
    case nir_intrinsic_load_pixel_coord:
+   case nir_intrinsic_load_frag_coord_xy:
    case nir_intrinsic_load_frag_coord_z:
    case nir_intrinsic_load_frag_coord_w:
+   case nir_intrinsic_load_frag_coord_w_rcp:
    case nir_intrinsic_load_frag_shading_rate:
    case nir_intrinsic_load_fully_covered:
    case nir_intrinsic_load_point_coord:
@@ -716,6 +761,7 @@ gather_intrinsic_info(nir_intrinsic_instr *instr, nir_shader *shader,
    case nir_intrinsic_load_work_dim:
    case nir_intrinsic_load_user_data_amd:
    case nir_intrinsic_load_view_index:
+   case nir_intrinsic_load_amplification_id_kk:
    case nir_intrinsic_load_barycentric_model:
    case nir_intrinsic_load_ray_launch_id:
    case nir_intrinsic_load_ray_launch_size:
@@ -736,6 +782,8 @@ gather_intrinsic_info(nir_intrinsic_instr *instr, nir_shader *shader,
    case nir_intrinsic_load_tcs_header_ir3:
    case nir_intrinsic_load_ray_triangle_vertex_positions:
    case nir_intrinsic_load_layer_id:
+   case nir_intrinsic_load_color0_amd:
+   case nir_intrinsic_load_color1_amd:
       BITSET_SET(shader->info.system_values_read,
                  nir_system_value_from_intrinsic(instr->intrinsic));
       break;
@@ -746,7 +794,8 @@ gather_intrinsic_info(nir_intrinsic_instr *instr, nir_shader *shader,
 
    case nir_intrinsic_load_barycentric_pixel:
       if (nir_intrinsic_interp_mode(instr) == INTERP_MODE_SMOOTH ||
-          nir_intrinsic_interp_mode(instr) == INTERP_MODE_NONE) {
+          (!shader->options->ignore_none_interpolation_in_sysval_gathering &&
+           nir_intrinsic_interp_mode(instr) == INTERP_MODE_NONE)) {
          BITSET_SET(shader->info.system_values_read,
                     SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL);
       } else if (nir_intrinsic_interp_mode(instr) == INTERP_MODE_NOPERSPECTIVE) {
@@ -757,7 +806,8 @@ gather_intrinsic_info(nir_intrinsic_instr *instr, nir_shader *shader,
 
    case nir_intrinsic_load_barycentric_centroid:
       if (nir_intrinsic_interp_mode(instr) == INTERP_MODE_SMOOTH ||
-          nir_intrinsic_interp_mode(instr) == INTERP_MODE_NONE) {
+          (!shader->options->ignore_none_interpolation_in_sysval_gathering &&
+           nir_intrinsic_interp_mode(instr) == INTERP_MODE_NONE)) {
          BITSET_SET(shader->info.system_values_read,
                     SYSTEM_VALUE_BARYCENTRIC_PERSP_CENTROID);
       } else if (nir_intrinsic_interp_mode(instr) == INTERP_MODE_NOPERSPECTIVE) {
@@ -768,7 +818,8 @@ gather_intrinsic_info(nir_intrinsic_instr *instr, nir_shader *shader,
 
    case nir_intrinsic_load_barycentric_sample:
       if (nir_intrinsic_interp_mode(instr) == INTERP_MODE_SMOOTH ||
-          nir_intrinsic_interp_mode(instr) == INTERP_MODE_NONE) {
+          (!shader->options->ignore_none_interpolation_in_sysval_gathering &&
+           nir_intrinsic_interp_mode(instr) == INTERP_MODE_NONE)) {
          BITSET_SET(shader->info.system_values_read,
                     SYSTEM_VALUE_BARYCENTRIC_PERSP_SAMPLE);
       } else if (nir_intrinsic_interp_mode(instr) == INTERP_MODE_NOPERSPECTIVE) {
@@ -823,6 +874,23 @@ gather_intrinsic_info(nir_intrinsic_instr *instr, nir_shader *shader,
       shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK);
       break;
 
+   case nir_intrinsic_load_tile_pan:
+   case nir_intrinsic_load_tile_res_pan: {
+      const nir_io_semantics io = nir_intrinsic_io_semantics(instr);
+      shader->info.outputs_read |=
+         BITFIELD64_RANGE(io.location, io.num_slots);
+      break;
+   }
+
+   case nir_intrinsic_blend_pan:
+   case nir_intrinsic_blend2_pan:
+   case nir_intrinsic_store_tile_pan: {
+      const nir_io_semantics io = nir_intrinsic_io_semantics(instr);
+      shader->info.outputs_written |=
+         BITFIELD64_RANGE(io.location, io.num_slots);
+      break;
+   }
+
    case nir_intrinsic_demote_samples:
       shader->info.fs.uses_discard = true;
       break;
@@ -874,7 +942,12 @@ gather_intrinsic_info(nir_intrinsic_instr *instr, nir_shader *shader,
           instr->intrinsic == nir_intrinsic_image_deref_samples ||
           instr->intrinsic == nir_intrinsic_bindless_image_levels ||
           instr->intrinsic == nir_intrinsic_bindless_image_size ||
-          instr->intrinsic == nir_intrinsic_bindless_image_samples)
+          instr->intrinsic == nir_intrinsic_bindless_image_samples ||
+          instr->intrinsic == nir_intrinsic_get_ubo_size ||
+          instr->intrinsic == nir_intrinsic_get_ssbo_size ||
+          instr->intrinsic == nir_intrinsic_image_heap_levels ||
+          instr->intrinsic == nir_intrinsic_image_heap_size ||
+          instr->intrinsic == nir_intrinsic_image_heap_samples)
          shader->info.uses_resource_info_query = true;
       break;
    }
@@ -894,6 +967,9 @@ gather_tex_info(nir_tex_instr *instr, nir_shader *shader)
    if (nir_tex_instr_src_index(instr, nir_tex_src_texture_handle) != -1 ||
        nir_tex_instr_src_index(instr, nir_tex_src_sampler_handle) != -1)
       shader->info.uses_bindless = true;
+
+   if (instr->embedded_sampler)
+      shader->info.uses_embedded_samplers = true;
 
    if (!nir_tex_instr_is_query(instr) &&
        (instr->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS ||
@@ -933,7 +1009,7 @@ gather_alu_info(nir_alu_instr *instr, nir_shader *shader)
 
 static void
 gather_func_info(nir_function_impl *func, nir_shader *shader,
-                 struct set *visited_funcs, void *dead_ctx)
+                 struct set *visited_funcs)
 {
    if (_mesa_set_search(visited_funcs, func))
       return;
@@ -947,7 +1023,7 @@ gather_func_info(nir_function_impl *func, nir_shader *shader,
             gather_alu_info(nir_instr_as_alu(instr), shader);
             break;
          case nir_instr_type_intrinsic:
-            gather_intrinsic_info(nir_instr_as_intrinsic(instr), shader, dead_ctx);
+            gather_intrinsic_info(nir_instr_as_intrinsic(instr), shader);
             break;
          case nir_instr_type_tex:
             gather_tex_info(nir_instr_as_tex(instr), shader);
@@ -959,7 +1035,7 @@ gather_func_info(nir_function_impl *func, nir_shader *shader,
             if (!call->indirect_callee.ssa)
                assert(impl || !"nir_shader_gather_info only works with linked shaders");
             if (impl)
-               gather_func_info(impl, shader, visited_funcs, dead_ctx);
+               gather_func_info(impl, shader, visited_funcs);
             break;
          }
          default:
@@ -977,6 +1053,7 @@ nir_shader_gather_info(nir_shader *shader, nir_function_impl *entrypoint)
    shader->info.bit_sizes_float = 0;
    shader->info.bit_sizes_int = 0;
    shader->info.uses_bindless = false;
+   shader->info.uses_embedded_samplers = false;
 
    nir_foreach_variable_with_modes(var, shader, nir_var_image | nir_var_uniform) {
       if (var->data.bindless)
@@ -1022,6 +1099,7 @@ nir_shader_gather_info(nir_shader *shader, nir_function_impl *entrypoint)
    shader->info.patch_outputs_written_indirectly = 0;
    shader->info.per_primitive_inputs = 0;
    shader->info.per_primitive_outputs = 0;
+   shader->info.per_view_outputs = 0;
 
    shader->info.uses_resource_info_query = false;
 
@@ -1029,12 +1107,18 @@ nir_shader_gather_info(nir_shader *shader, nir_function_impl *entrypoint)
       shader->info.vs.double_inputs = 0;
    }
    if (shader->info.stage == MESA_SHADER_FRAGMENT) {
+      shader->info.fs.accesses_pixel_local_storage = false;
       shader->info.fs.uses_sample_qualifier = false;
       shader->info.fs.uses_discard = false;
       shader->info.fs.color_is_dual_source = false;
       shader->info.fs.uses_fbfetch_output = false;
       shader->info.fs.needs_coarse_quad_helper_invocations = false;
       shader->info.fs.needs_full_quad_helper_invocations = false;
+
+      /* By definition the fragment shader knows, unless we fail to gather. */
+      shader->info.known_interpolation_qualifiers = true;
+      shader->info.linear_varyings = 0;
+      shader->info.perspective_varyings = 0;
    }
    if (shader->info.stage == MESA_SHADER_TESS_CTRL) {
       shader->info.tess.tcs_same_invocation_inputs_read = 0;
@@ -1057,12 +1141,11 @@ nir_shader_gather_info(nir_shader *shader, nir_function_impl *entrypoint)
    if (shader->info.stage != MESA_SHADER_FRAGMENT)
       shader->info.writes_memory = shader->info.has_transform_feedback_varyings;
 
-   void *dead_ctx = ralloc_context(NULL);
-   struct set *visited_funcs = _mesa_pointer_set_create(dead_ctx);
-   gather_func_info(entrypoint, shader, visited_funcs, dead_ctx);
-   ralloc_free(dead_ctx);
+   struct set visited_funcs;
+   _mesa_pointer_set_init(&visited_funcs, NULL);
+   gather_func_info(entrypoint, shader, &visited_funcs);
+   _mesa_set_fini(&visited_funcs, NULL);
 
-   shader->info.per_view_outputs = 0;
    nir_foreach_shader_out_variable(var, shader) {
       if (var->data.per_primitive) {
          assert(shader->info.stage == MESA_SHADER_MESH);
@@ -1102,5 +1185,20 @@ nir_shader_gather_info(nir_shader *shader, nir_function_impl *entrypoint)
 
          shader->info.ray_queries += MAX2(glsl_get_aoa_size(var->type), 1);
       }
+   }
+
+   /* Clip distance varyings might have been eliminated because they only
+    * contained out-of-bounds writes. Clear clip/cull distance array sizes
+    * in shader_info if they no longer exist. The array sizes refer to
+    * outputs except FS where they refer to inputs.
+    */
+   uint64_t clipdist_io_mask = shader->info.stage == MESA_SHADER_FRAGMENT ?
+                                  shader->info.inputs_read :
+                                  shader->info.outputs_written;
+   if (!(clipdist_io_mask &
+         (BITFIELD64_RANGE(VARYING_SLOT_CLIP_DIST0, 2) |
+          BITFIELD64_RANGE(VARYING_SLOT_CULL_DIST0, 2)))) {
+      shader->info.clip_distance_array_size = 0;
+      shader->info.cull_distance_array_size = 0;
    }
 }

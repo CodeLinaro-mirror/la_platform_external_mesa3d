@@ -27,6 +27,7 @@
 #include "vk_common_entrypoints.h"
 #include "vk_device.h"
 #include "vk_enum_defines.h"
+#include "vk_format.h"
 #include "vk_image.h"
 #include "vk_log.h"
 #include "vk_physical_device.h"
@@ -65,6 +66,73 @@ vk_android_get_ugralloc(void)
    static once_flag once = ONCE_FLAG_INIT;
    call_once(&once, vk_android_init_ugralloc_once);
    return _gralloc;
+}
+
+static int vk_android_hal_open(const struct hw_module_t *mod, const char *id,
+                               struct hw_device_t **dev);
+
+static_assert(HWVULKAN_DISPATCH_MAGIC == ICD_LOADER_MAGIC, "");
+
+PUBLIC struct hwvulkan_module_t HAL_MODULE_INFO_SYM = {
+   .common =
+      {
+         .tag = HARDWARE_MODULE_TAG,
+         .module_api_version = HWVULKAN_MODULE_API_VERSION_0_1,
+         .hal_api_version = HARDWARE_MAKE_API_VERSION(1, 0),
+         .id = HWVULKAN_HARDWARE_MODULE_ID,
+         .name = "Mesa 3D Vulkan HAL",
+         .author = "Mesa 3D",
+         .methods =
+            &(hw_module_methods_t){
+               .open = vk_android_hal_open,
+            },
+      },
+};
+
+static int
+vk_android_hal_close(struct hw_device_t *dev)
+{
+   /* the hw_device_t::close() function is called upon driver unloading */
+   assert(dev->version == HWVULKAN_DEVICE_API_VERSION_0_1);
+   assert(dev->module == &HAL_MODULE_INFO_SYM.common);
+
+   hwvulkan_device_t *hal_dev = container_of(dev, hwvulkan_device_t, common);
+   free(hal_dev);
+   return 0;
+}
+
+static int
+vk_android_hal_open(const struct hw_module_t *mod, const char *id,
+                    struct hw_device_t **dev)
+{
+   assert(mod == &HAL_MODULE_INFO_SYM.common);
+   assert(strcmp(id, HWVULKAN_DEVICE_0) == 0);
+
+   hwvulkan_device_t *hal_dev = malloc(sizeof(*hal_dev));
+   if (!hal_dev)
+      return -1;
+
+   *hal_dev = (hwvulkan_device_t){
+      .common =
+         {
+            .tag = HARDWARE_DEVICE_TAG,
+            .version = HWVULKAN_DEVICE_API_VERSION_0_1,
+            .module = &HAL_MODULE_INFO_SYM.common,
+            .close = vk_android_hal_close,
+         },
+      .EnumerateInstanceExtensionProperties =
+         (PFN_vkEnumerateInstanceExtensionProperties)vk_icdGetInstanceProcAddr(
+            NULL, "vkEnumerateInstanceExtensionProperties"),
+      .CreateInstance =
+         (PFN_vkCreateInstance)vk_icdGetInstanceProcAddr(
+            NULL, "vkCreateInstance"),
+      .GetInstanceProcAddr =
+         (PFN_vkGetInstanceProcAddr)vk_icdGetInstanceProcAddr(
+            NULL, "vkGetInstanceProcAddr"),
+   };
+
+   *dev = &hal_dev->common;
+   return 0;
 }
 
 static VkResult
@@ -122,19 +190,38 @@ vk_gralloc_to_drm_explicit_layout(
 }
 
 VkResult
-vk_android_import_anb(struct vk_device *device,
-                      const VkImageCreateInfo *pCreateInfo,
-                      const VkAllocationCallbacks *alloc,
-                      struct vk_image *image)
+vk_android_import_anb_memory(struct vk_device *device,
+                             struct vk_image *image,
+                             const VkNativeBufferANDROID *anb,
+                             const VkAllocationCallbacks *alloc)
 {
-   VkResult result;
+   assert(anb && anb->handle && anb->handle->numFds > 0);
 
-   const VkNativeBufferANDROID *native_buffer =
-      vk_find_struct_const(pCreateInfo->pNext, NATIVE_BUFFER_ANDROID);
+   int dma_buf_fd = anb->handle->data[0];
 
-   assert(native_buffer);
-   assert(native_buffer->handle);
-   assert(native_buffer->handle->numFds > 0);
+   /* Query image memory requirements for size and supported memory types */
+   VkMemoryRequirements mem_reqs;
+   device->dispatch_table.GetImageMemoryRequirements(
+      (VkDevice)device, (VkImage)image, &mem_reqs);
+
+   VkMemoryFdPropertiesKHR fd_props = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
+   };
+   VkResult result = device->dispatch_table.GetMemoryFdPropertiesKHR(
+      (VkDevice)device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+      dma_buf_fd, &fd_props);
+   if (result != VK_SUCCESS)
+      return result;
+
+   uint32_t compatible_types = mem_reqs.memoryTypeBits & fd_props.memoryTypeBits;
+   if (!compatible_types)
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+
+   int dup_fd = os_dupfd_cloexec(dma_buf_fd);
+   if (dup_fd < 0) {
+      return (errno == EMFILE) ? VK_ERROR_TOO_MANY_OBJECTS
+                               : VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
 
    const VkMemoryDedicatedAllocateInfo ded_alloc = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
@@ -146,23 +233,39 @@ vk_android_import_anb(struct vk_device *device,
       .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
       .pNext = &ded_alloc,
       .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
-      .fd = os_dupfd_cloexec(native_buffer->handle->data[0]),
+      .fd = dup_fd,
    };
-
+   const VkMemoryAllocateInfo alloc_info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .pNext = &import_info,
+      .allocationSize = mem_reqs.size,
+      .memoryTypeIndex = ffs(compatible_types) - 1,
+   };
    result = device->dispatch_table.AllocateMemory(
-      (VkDevice)device,
-      &(VkMemoryAllocateInfo){
-         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-         .pNext = &import_info,
-         .allocationSize = lseek(import_info.fd, 0, SEEK_END),
-         .memoryTypeIndex = 0, /* Should we be smarter here? */
-      },
-      alloc, &image->anb_memory);
-
+      (VkDevice)device, &alloc_info, alloc, &image->anb_memory);
    if (result != VK_SUCCESS) {
-      close(import_info.fd);
+      close(dup_fd);
       return result;
    }
+
+   return VK_SUCCESS;
+}
+
+VkResult
+vk_android_import_anb(struct vk_device *device,
+                      const VkImageCreateInfo *pCreateInfo,
+                      const VkAllocationCallbacks *alloc,
+                      struct vk_image *image)
+{
+   const VkNativeBufferANDROID *native_buffer =
+      vk_find_struct_const(pCreateInfo->pNext, NATIVE_BUFFER_ANDROID);
+
+   assert(native_buffer);
+
+   VkResult result = vk_android_import_anb_memory(device, image,
+                                                  native_buffer, alloc);
+   if (result != VK_SUCCESS)
+      return result;
 
    VkBindImageMemoryInfo bind_info = {
       .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
@@ -191,6 +294,91 @@ vk_android_get_anb_layout(
 
    return vk_gralloc_to_drm_explicit_layout(&gr_handle, out,
                                             out_layouts, max_planes);
+}
+
+VkResult
+vk_android_init_deferred_image(struct vk_device *device,
+                               struct vk_image *image,
+                               const VkImageCreateInfo *pCreateInfo,
+                               const VkAllocationCallbacks *pAllocator)
+{
+   /* collect all dynamic array infos */
+   uint32_t queue_family_count = 0;
+   uint32_t view_format_count = 0;
+
+   if (pCreateInfo->sharingMode == VK_SHARING_MODE_CONCURRENT)
+      queue_family_count = pCreateInfo->queueFamilyIndexCount;
+
+   const VkImageFormatListCreateInfo *raw_list =
+      vk_find_struct_const(pCreateInfo->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
+   if (raw_list)
+      view_format_count = raw_list->viewFormatCount;
+
+   /* Extend below when drivers support more extensions that interact with ANB
+    * or AHB. e.g. VK_EXT_image_compression_control
+    */
+   VK_MULTIALLOC(ma);
+   VK_MULTIALLOC_DECL(&ma, VkImageCreateInfo, create_info, 1);
+   VK_MULTIALLOC_DECL(&ma, VkImageFormatListCreateInfo, list_info, 1);
+   VK_MULTIALLOC_DECL(&ma, VkImageStencilUsageCreateInfo, stencil_info, 1);
+   VK_MULTIALLOC_DECL(&ma, uint32_t, queue_families, queue_family_count);
+   VK_MULTIALLOC_DECL(&ma, VkFormat, view_formats, view_format_count);
+
+   if (!vk_multialloc_zalloc2(&ma, &device->alloc, pAllocator,
+                              VK_SYSTEM_ALLOCATION_SCOPE_OBJECT))
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+   /* prepare the deferred VkImageCreateInfo chain */
+   *create_info = *pCreateInfo;
+   create_info->pNext = NULL;
+   /* Assign resolved AHB external format */
+   create_info->format = image->format;
+   create_info->tiling = image->tiling =
+      VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+   if (pCreateInfo->sharingMode == VK_SHARING_MODE_CONCURRENT) {
+      typed_memcpy(queue_families, pCreateInfo->pQueueFamilyIndices,
+                   pCreateInfo->queueFamilyIndexCount);
+      create_info->pQueueFamilyIndices = queue_families;
+   }
+
+   /* Per spec section 12.3. Images
+    *
+    * - If tiling is VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT and flags contains
+    *   VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, then the pNext chain must include a
+    *   VkImageFormatListCreateInfo structure with non-zero viewFormatCount.
+    *
+    * ANB and aliased ANB always chain proper format list for mutable swapchain
+    * image support, but AHB is allowed to mutate without an explicit format
+    * list due to legacy spec issue. So we chain a view format of the create
+    * format itself to satisfy VK_EXT_image_drm_format_modifier VUs.
+    */
+   if (view_format_count ||
+       image->create_flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) {
+      if (view_format_count) {
+         typed_memcpy(view_formats, raw_list->pViewFormats, view_format_count);
+      } else {
+         view_format_count = 1;
+         view_formats = &create_info->format;
+      }
+      *list_info = (VkImageFormatListCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+         .viewFormatCount = view_format_count,
+         .pViewFormats = view_formats,
+      };
+      __vk_append_struct(create_info, list_info);
+   }
+
+   if (image->stencil_usage) {
+      *stencil_info = (VkImageStencilUsageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO,
+         .stencilUsage = image->stencil_usage,
+      };
+      __vk_append_struct(create_info, stencil_info);
+   }
+
+   image->android_deferred_create_info = create_info;
+
+   return VK_SUCCESS;
 }
 
 static VkResult
@@ -335,29 +523,47 @@ vk_common_QueueSignalReleaseImageANDROID(VkQueue _queue,
 {
    VK_FROM_HANDLE(vk_queue, queue, _queue);
    struct vk_device *device = queue->base.device;
-   VkResult result = VK_SUCCESS;
+   VkResult result;
 
-   STACK_ARRAY(VkPipelineStageFlags, stage_flags, MAX2(1, waitSemaphoreCount));
-   for (uint32_t i = 0; i < MAX2(1, waitSemaphoreCount); i++)
-      stage_flags[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-
-   result = vk_anb_semaphore_init_once(queue, device);
-   if (result != VK_SUCCESS) {
-      STACK_ARRAY_FINISH(stage_flags);
-      return result;
+   if (waitSemaphoreCount == 0) {
+      *pNativeFenceFd = -1;
+      return VK_SUCCESS;
    }
 
-   const VkSubmitInfo submit_info = {
-      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-      .waitSemaphoreCount = waitSemaphoreCount,
-      .pWaitSemaphores = pWaitSemaphores,
-      .pWaitDstStageMask = stage_flags,
-      .signalSemaphoreCount = 1,
-      .pSignalSemaphores = &queue->anb_semaphore,
+   result = vk_anb_semaphore_init_once(queue, device);
+   if (result != VK_SUCCESS)
+      return result;
+
+   STACK_ARRAY(VkSemaphoreSubmitInfo, wait_infos, waitSemaphoreCount);
+   for (uint32_t i = 0; i < waitSemaphoreCount; i++) {
+      wait_infos[i] = (VkSemaphoreSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+         .semaphore = pWaitSemaphores[i],
+         /* see wsi_common_queue_present for the rationale */
+         .stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+      };
+   }
+   const VkSemaphoreSubmitInfo signal_info = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+      .semaphore = queue->anb_semaphore,
+      /* see wsi_common_queue_present for the rationale */
+      .stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
    };
-   result = device->dispatch_table.QueueSubmit(_queue, 1, &submit_info,
-                                               VK_NULL_HANDLE);
-   STACK_ARRAY_FINISH(stage_flags);
+   if (device->copy_sync_payloads != NULL) {
+      result = vk_device_copy_semaphore_payloads(
+         device, waitSemaphoreCount, wait_infos, 1, &signal_info, 0, NULL);
+   } else {
+      const VkSubmitInfo2 submit_info = {
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+         .waitSemaphoreInfoCount = waitSemaphoreCount,
+         .pWaitSemaphoreInfos = wait_infos,
+         .signalSemaphoreInfoCount = 1,
+         .pSignalSemaphoreInfos = &signal_info,
+      };
+      result = device->dispatch_table.QueueSubmit2(_queue, 1, &submit_info,
+                                                   VK_NULL_HANDLE);
+   }
+   STACK_ARRAY_FINISH(wait_infos);
    if (result != VK_SUCCESS)
       return result;
 
@@ -671,6 +877,13 @@ get_ahb_buffer_format_properties2(
    if (!gpu_usage)
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 
+   /* No known gralloc implementations currently allocate with a
+    * layers > 1. So return an error if we happen to get one since
+    * the rest of mesa won't handle it properly.
+    */
+   if (desc.layers > 1)
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE_KHR;
+
    /* Fill properties fields based on description. */
    VkAndroidHardwareBufferFormatProperties2ANDROID *p = pProperties;
 
@@ -726,6 +939,13 @@ get_ahb_buffer_format_properties2(
       break;
    case DRM_FORMAT_NV12:
       external_format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+      break;
+   case DRM_FORMAT_P010:
+      external_format = VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
+      break;
+   case DRM_FORMAT_XBGR8888:
+      /* This can be resolved from IMPLEMENTATION_DEFINED AHB format */
+      external_format = VK_FORMAT_R8G8B8A8_UNORM;
       break;
    default:
       mesa_loge("Unsupported external DRM format: %d", info.drm_fourcc);
@@ -792,36 +1012,68 @@ vk_common_GetAndroidHardwareBufferPropertiesANDROID(
    VK_FROM_HANDLE(vk_device, device, device_h);
    VkResult result;
 
-   VkAndroidHardwareBufferFormatPropertiesANDROID *format_prop =
-      vk_find_struct(pProperties->pNext, ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID);
+   VkAndroidHardwareBufferFormatPropertiesANDROID *format_prop = NULL;
+   VkAndroidHardwareBufferFormatProperties2ANDROID *format_prop2 = NULL;
+   VkAndroidHardwareBufferFormatResolvePropertiesANDROID *format_resolve = NULL;
 
-   /* Fill format properties of an Android hardware buffer. */
-   if (format_prop) {
-      VkAndroidHardwareBufferFormatProperties2ANDROID format_prop2 = {
-         .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_2_ANDROID,
-      };
-      result = get_ahb_buffer_format_properties2(device, buffer, &format_prop2);
-      if (result != VK_SUCCESS)
-         return result;
-
-      format_prop->format                 = format_prop2.format;
-      format_prop->externalFormat         = format_prop2.externalFormat;
-      format_prop->formatFeatures         =
-         vk_format_features2_to_features(format_prop2.formatFeatures);
-      format_prop->samplerYcbcrConversionComponents =
-         format_prop2.samplerYcbcrConversionComponents;
-      format_prop->suggestedYcbcrModel    = format_prop2.suggestedYcbcrModel;
-      format_prop->suggestedYcbcrRange    = format_prop2.suggestedYcbcrRange;
-      format_prop->suggestedXChromaOffset = format_prop2.suggestedXChromaOffset;
-      format_prop->suggestedYChromaOffset = format_prop2.suggestedYChromaOffset;
+   vk_foreach_struct(ext, pProperties->pNext) {
+      switch (ext->sType) {
+      case VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID:
+         format_prop = (void *)ext;
+         break;
+      case VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_2_ANDROID:
+         format_prop2 = (void *)ext;
+         break;
+      case VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_RESOLVE_PROPERTIES_ANDROID:
+         format_resolve = (void *)ext;
+         break;
+      default:
+         break;
+      }
    }
 
-   VkAndroidHardwareBufferFormatProperties2ANDROID *format_prop2 =
-      vk_find_struct(pProperties->pNext, ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_2_ANDROID);
+   /* Fill format properties of an Android hardware buffer. */
+   VkAndroidHardwareBufferFormatProperties2ANDROID local_prop2 = {
+      .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_2_ANDROID,
+   };
+   if (!format_prop2 && (format_prop || format_resolve))
+      format_prop2 = &local_prop2;
+
    if (format_prop2) {
       result = get_ahb_buffer_format_properties2(device, buffer, format_prop2);
       if (result != VK_SUCCESS)
          return result;
+   }
+
+   if (format_prop) {
+      format_prop->format                 = format_prop2->format;
+      format_prop->externalFormat         = format_prop2->externalFormat;
+      format_prop->formatFeatures         =
+         vk_format_features2_to_features(format_prop2->formatFeatures);
+      format_prop->samplerYcbcrConversionComponents =
+         format_prop2->samplerYcbcrConversionComponents;
+      format_prop->suggestedYcbcrModel    = format_prop2->suggestedYcbcrModel;
+      format_prop->suggestedYcbcrRange    = format_prop2->suggestedYcbcrRange;
+      format_prop->suggestedXChromaOffset = format_prop2->suggestedXChromaOffset;
+      format_prop->suggestedYChromaOffset = format_prop2->suggestedYChromaOffset;
+   }
+
+   if (format_resolve) {
+      if (device->enabled_extensions.ANDROID_external_format_resolve) {
+         assert(format_prop2->externalFormat != VK_FORMAT_UNDEFINED);
+         const uint32_t num_bits = vk_format_get_component_bits(
+            format_prop2->externalFormat, UTIL_FORMAT_COLORSPACE_RGB, 1);
+         format_resolve->colorAttachmentFormat =
+            num_bits == 8 ? VK_FORMAT_R8G8B8A8_UNORM
+                          : VK_FORMAT_R16G16B16A16_UNORM;
+
+         format_prop2->formatFeatures |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT;
+         if (format_prop) {
+            format_prop->formatFeatures |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+         }
+      } else {
+         format_resolve->colorAttachmentFormat = VK_FORMAT_UNDEFINED;
+      }
    }
 
    const native_handle_t *handle = AHardwareBuffer_getNativeHandle(buffer);
@@ -932,6 +1184,16 @@ vk_android_get_ahb_buffer_properties(
       .compatibleHandleTypes =
          VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID,
    };
+}
+
+bool vk_android_rp_attachment_has_external_format(
+   const VkAttachmentDescription2 *desc)
+{
+   const VkExternalFormatANDROID *format_info =
+      vk_find_struct_const(desc->pNext,
+                           EXTERNAL_FORMAT_ANDROID);
+   return (desc->format == VK_FORMAT_UNDEFINED) &&
+          (format_info != NULL);
 }
 
 #endif /* ANDROID_API_LEVEL >= 26 */

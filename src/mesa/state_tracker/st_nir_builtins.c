@@ -31,7 +31,7 @@ void
 st_nir_finish_builtin_nir(struct st_context *st, nir_shader *nir)
 {
    struct pipe_screen *screen = st->screen;
-   gl_shader_stage stage = nir->info.stage;
+   mesa_shader_stage stage = nir->info.stage;
 
    MESA_TRACE_FUNC();
 
@@ -58,18 +58,18 @@ st_nir_finish_builtin_nir(struct st_context *st, nir_shader *nir)
    st_nir_lower_samplers(screen, nir, NULL, NULL);
    st_nir_lower_uniforms(st, nir);
    if (!screen->caps.nir_images_as_deref)
-      NIR_PASS(_, nir, gl_nir_lower_images, false);
+      NIR_PASS(_, nir, gl_nir_lower_images, NULL, false);
 
    assert(nir->info.stage == MESA_SHADER_COMPUTE || nir->info.io_lowered);
 
    if (nir->info.io_lowered &&
        !(nir->options->io_options & nir_io_has_intrinsics)) {
-      NIR_PASS(_, nir, st_nir_unlower_io_to_vars);
+      NIR_PASS(_, nir, nir_unlower_io_to_vars, false);
       gl_nir_opts(nir);
    }
 
    if (screen->finalize_nir) {
-      screen->finalize_nir(screen, nir);
+      screen->finalize_nir(screen, nir, true);
    } else {
       gl_nir_opts(nir);
    }

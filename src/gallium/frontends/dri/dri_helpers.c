@@ -427,16 +427,24 @@ static const struct dri2_format_mapping dri2_format_table[] = {
         PIPE_FORMAT_R10G10B10X2_UNORM, 1, },
       { DRM_FORMAT_ARGB8888,      __DRI_IMAGE_FORMAT_ARGB8888,
         PIPE_FORMAT_BGRA8888_UNORM, 1, },
+      { DRM_FORMAT_BGRA8888,      PIPE_FORMAT_A8R8G8B8_UNORM,
+        PIPE_FORMAT_A8R8G8B8_UNORM, 1, },
       { DRM_FORMAT_ABGR8888,      __DRI_IMAGE_FORMAT_ABGR8888,
         PIPE_FORMAT_RGBA8888_UNORM, 1, },
+      { DRM_FORMAT_RGBA8888,      PIPE_FORMAT_A8B8G8R8_UNORM,
+        PIPE_FORMAT_A8B8G8R8_UNORM, 1, },
       { __DRI_IMAGE_FOURCC_SARGB8888,     __DRI_IMAGE_FORMAT_SARGB8,
         PIPE_FORMAT_BGRA8888_SRGB, 1, },
       { DRM_FORMAT_XRGB8888,      __DRI_IMAGE_FORMAT_XRGB8888,
         PIPE_FORMAT_BGRX8888_UNORM, 1, },
+      { DRM_FORMAT_BGRX8888,      PIPE_FORMAT_X8R8G8B8_UNORM,
+        PIPE_FORMAT_X8R8G8B8_UNORM, 1, },
       { DRM_FORMAT_RGB888,        __DRI_IMAGE_FORMAT_RGB888,
         PIPE_FORMAT_B8G8R8_UNORM, 1, },
       { DRM_FORMAT_XBGR8888,      __DRI_IMAGE_FORMAT_XBGR8888,
         PIPE_FORMAT_RGBX8888_UNORM, 1, },
+      { DRM_FORMAT_RGBX8888,      PIPE_FORMAT_X8B8G8R8_UNORM,
+        PIPE_FORMAT_X8B8G8R8_UNORM, 1, },
       { DRM_FORMAT_BGR888,        __DRI_IMAGE_FORMAT_BGR888,
         PIPE_FORMAT_R8G8B8_UNORM, 1, },
       { DRM_FORMAT_ARGB1555,      __DRI_IMAGE_FORMAT_ARGB1555,
@@ -617,6 +625,18 @@ static const struct dri2_format_mapping dri2_format_table[] = {
         PIPE_FORMAT_NV16, 2,
         { { 0, 0, 0, __DRI_IMAGE_FORMAT_R8 },
           { 1, 1, 0, __DRI_IMAGE_FORMAT_GR88 } } },
+      { DRM_FORMAT_NV61,          __DRI_IMAGE_FORMAT_NONE,
+        PIPE_FORMAT_NV61, 2,
+        { { 0, 0, 0, __DRI_IMAGE_FORMAT_R8 },
+          { 1, 1, 0, __DRI_IMAGE_FORMAT_GR88 } } },
+      { DRM_FORMAT_NV24,          __DRI_IMAGE_FORMAT_NONE,
+        PIPE_FORMAT_NV24, 2,
+        { { 0, 0, 0, __DRI_IMAGE_FORMAT_R8 },
+          { 1, 0, 0, __DRI_IMAGE_FORMAT_GR88 } } },
+      { DRM_FORMAT_NV42,          __DRI_IMAGE_FORMAT_NONE,
+        PIPE_FORMAT_NV42, 2,
+        { { 0, 0, 0, __DRI_IMAGE_FORMAT_R8 },
+          { 1, 0, 0, __DRI_IMAGE_FORMAT_GR88 } } },
 
       { DRM_FORMAT_AYUV,      __DRI_IMAGE_FORMAT_ABGR8888,
         PIPE_FORMAT_AYUV, 1,
@@ -762,8 +782,13 @@ dri2_yuv_dma_buf_supported(struct dri_screen *screen,
       return false;
 
    for (unsigned i = 0; i < map->nplanes; i++) {
-      if (!pscreen->is_format_supported(pscreen, map->planes[i].dri_format,
-            screen->target, 0, 0, PIPE_BIND_SAMPLER_VIEW))
+      /* Some planar-YUV formats can't be lowered unless the HW supports
+       * specific YUV-as-RGB formats. Those have their plane format set
+       * to __DRI_IMAGE_FORMAT_NONE. */
+      if (map->planes[i].dri_format == __DRI_IMAGE_FORMAT_NONE ||
+          !pscreen->is_format_supported(pscreen, map->planes[i].dri_format,
+                                        screen->target, 0, 0,
+                                        PIPE_BIND_SAMPLER_VIEW))
          return false;
    }
    return true;
