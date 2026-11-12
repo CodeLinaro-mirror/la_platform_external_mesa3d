@@ -17,6 +17,7 @@ package {
 python_binary_host {
     name: "freedreno_devices_py_binary",
     main: "freedreno_devices.py",
+    strict_deps: false,
     srcs: [
         "freedreno_dev_info.py",
         "freedreno_devices.py",
