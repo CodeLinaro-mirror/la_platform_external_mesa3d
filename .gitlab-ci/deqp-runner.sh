@@ -224,10 +224,10 @@ deqp-runner junit \
 # Report the flakes to the IRC channel for monitoring (if configured):
 if [ -n "$FLAKES_CHANNEL" ]; then
   python3 $INSTALL/report-flakes.py \
+         ${CI_TRON_JOB_HTTP_SERVER:+--proxy-connect ${CI_TRON_JOB_HTTP_SERVER#http://}} \
          --host irc.oftc.net \
          --port 6667 \
          --results $RESULTS_DIR/results.csv \
-         --known-flakes $INSTALL/$GPU_VERSION-flakes.txt \
          --channel "$FLAKES_CHANNEL" \
          --runner "$CI_RUNNER_DESCRIPTION" \
          --job "$CI_JOB_ID" \

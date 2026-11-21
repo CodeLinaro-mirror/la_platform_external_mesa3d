@@ -109,7 +109,7 @@ get_src_words(struct validate_state *validate, jay_inst *I, unsigned s)
    if (I->op == JAY_OPCODE_DPAS) {
       const unsigned dpas_exec_size = 8 * reg_unit(shader->devinfo);
       const unsigned grf_size = shader->devinfo->grf_size;
-      const unsigned acc_size_B = jay_type_size_bits(jay_dpas_acc_type(I)) / 8;
+      const unsigned acc_size_B = jay_type_size_B(jay_dpas_acc_type(I));
 
       unsigned bytes;
       switch (s) {
@@ -198,8 +198,6 @@ validate_def(struct validate_state *validate,
       CHECK(!def.num_values_m1);
       CHECK(!def.negate);
       CHECK(!def.abs);
-   } else if (def.file == ACCUM) {
-      CHECK(validate->post_ra);
    } else {
       CHECK(jay_base_index(def) != JAY_SENTINEL || validate->post_ra);
    }
@@ -280,8 +278,7 @@ validate_inst(struct validate_state *validate, jay_inst *I)
 
    /* We should not be clobbering multiple flags in SIMD16 with a mov.u32 */
    CHECK(!(I->dst.file == FLAG &&
-           jay_type_size_bits(I->type) >
-              jay_type_size_bits(jay_flag_type(validate->func))));
+           jay_type_size_bits(I->type) > jay_flag_bits(validate->func)));
 
    unsigned num_srcs = I->num_srcs;
 
@@ -345,16 +342,13 @@ validate_inst(struct validate_state *validate, jay_inst *I)
    } else if (I->op == JAY_OPCODE_SYNC) {
       CHECK(validate->post_ra && "SYNC does not exist while scheduling");
    } else if (I->op == JAY_OPCODE_ZIP) {
-      unsigned ugpr_per_grf = jay_ugpr_per_grf(validate->func->shader);
       CHECK(I->dst.file == GPR);
 
       jay_foreach_src(I, s) {
-         if (s < jay_grf_per_gpr(validate->func->shader)) {
-            CHECK(I->src[s].file == UGPR &&
-                  jay_num_values(I->src[s]) == ugpr_per_grf);
-         } else {
-            CHECK(jay_is_null(I->src[s]));
-         }
+         bool is_null = s >= jay_grf_per_gpr(validate->func->shader);
+
+         CHECK(jay_is_null(I->src[s]) == is_null);
+         CHECK(I->src[s].file == UGPR || is_null);
       }
    } else if (I->op == JAY_OPCODE_SLICE_REPACK) {
       const bool unpack = jay_slice_repack_unpack(I);

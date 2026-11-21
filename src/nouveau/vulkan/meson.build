@@ -112,7 +112,7 @@ nvk_entrypoints = custom_target(
   command : [
     prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
     '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@', '--prefix', 'nvk',
-    '--beta', with_vulkan_beta.to_string(),
+    vulkan_gen_beta_arg,
   ],
   depend_files : vk_entrypoints_gen_depend_files,
 )
@@ -187,6 +187,7 @@ nvk_bindings_rs_gen = rust.bindgen(
   ],
   args: [
     bindgen_output_args,
+    util_rs_bindgen_args,
     '--no-prepend-enum-name',
     '--with-derive-default',
     '--allowlist-type', 'Std.*|vk_video.*|.*nv.*|Vk.*|vk.*',
@@ -215,6 +216,7 @@ libnvk_bindings_rs = static_library(
   link_with : [libnvk_bindings_rs_extern],
   gnu_symbol_visibility: 'hidden',
   rust_abi: 'rust',
+  dependencies: idep_mesa_util_rs,
 )
 
 libnvk_rs = static_library(

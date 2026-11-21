@@ -184,7 +184,8 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_external_memory_host = true,
       .EXT_hdr_metadata = true,
       .EXT_image_2d_view_of_3d = true,
-      .EXT_image_view_min_lod = KK_EXPERIMENTAL(IMAGE_VIEW_MIN_LOD),
+      .EXT_image_view_min_lod = pdev->info.gpu_apple_family >= 11 ||
+                                KK_EXPERIMENTAL(IMAGE_VIEW_MIN_LOD),
       .EXT_load_store_op_none = true,
       .EXT_map_memory_placed = true,
       .EXT_memory_budget = true,
@@ -1117,6 +1118,9 @@ kk_parse_environment_options(struct kk_physical_device *pdev)
       settings->disabled_workarounds |= BITFIELD64_BIT(index);
    }
 
+   /* No longer needed workarounds (to be deleted in code eventually) */
+   settings->disabled_workarounds |= BITFIELD64_BIT(17);
+
    /* Workarounds resolved on macOS 27 */
    if (ns_is_os_version_at_least(27, 0, 0)) {
       /* 1-6 */
@@ -1125,8 +1129,8 @@ kk_parse_environment_options(struct kk_physical_device *pdev)
       settings->disabled_workarounds |= BITFIELD64_BIT(8);
       settings->disabled_workarounds |= BITFIELD64_BIT(11);
       settings->disabled_workarounds |= BITFIELD64_BIT(12);
-      settings->disabled_workarounds |= BITFIELD64_BIT(17);
       settings->disabled_workarounds |= BITFIELD64_BIT(18);
+      settings->disabled_workarounds |= BITFIELD64_BIT(20);
    }
    /* M5 only workarounds */
    if (pdev->info.gpu_apple_family >= 10) {
@@ -1138,6 +1142,10 @@ kk_parse_environment_options(struct kk_physical_device *pdev)
    /* M3+ only workarounds */
    if (pdev->info.gpu_apple_family < 9) {
       settings->disabled_workarounds |= BITFIELD64_BIT(18);
+   }
+   if (pdev->info.gpu_apple_family >= 9) {
+      settings->disabled_workarounds |= BITFIELD64_BIT(10);
+      settings->disabled_workarounds |= BITFIELD64_BIT(19);
    }
 }
 

@@ -518,6 +518,13 @@ process_instructions(exec_ctx& ctx, Block* block, std::vector<aco_ptr<Instructio
          state = Exact;
          ctx.handle_wqm = false;
          continue;
+      } else if (instr->opcode == aco_opcode::p_end_with_regs && state == WQM) {
+         /* This instruction can also indicate the end of WQM mode. */
+         assert(block->kind & block_kind_top_level && info.exec.size() == 2);
+         info.exec.pop_back();
+         instr->operands[0] = info.exec[0].op;
+         state = Exact;
+         ctx.handle_wqm = false;
       } else if (instr_disables_wqm(instr.get())) {
          if (!ctx.handle_wqm) {
             remove_disable_wqm(instr.get());
@@ -718,6 +725,8 @@ disable_wqm_block(Program* program, Block* block)
                local_wqm_mov = nullptr;
             } else if (def.physReg() == scc) {
                local_exact_and = nullptr;
+            } else if (def.physReg() == sgpr_null) {
+               continue;
             } else if (local_exact_and && regs_intersect(def, local_exact_and->operands[0])) {
                local_exact_and = nullptr;
             } else if (local_exact_and && regs_intersect(def, local_exact_and->definitions[0])) {

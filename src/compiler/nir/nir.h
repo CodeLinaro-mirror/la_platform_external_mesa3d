@@ -319,6 +319,8 @@ typedef enum {
 } nir_tensor_view_fields;
 
 #define NIR_TENSOR_VIEW_MAX_PERMUTATIONS 5
+/* maximum value of V in the tensor decode vector spec */
+#define NIR_CMAT_VECTOR_DECODE_MAX_V 8
 
 /**
  * tensor load cmat call information.
@@ -1265,12 +1267,12 @@ nir_src_num_components(nir_src src)
    return src.ssa->num_components;
 }
 
-nir_block *nir_src_get_block(nir_src *src);
+nir_block *nir_src_get_block(const nir_src *src);
 
-bool nir_def_is_divergent_at_use_block(nir_def *def, nir_block *block);
+bool nir_def_is_divergent_at_use_block(const nir_def *def, const nir_block *block);
 
 static inline bool
-nir_src_is_divergent(nir_src *src)
+nir_src_is_divergent(const nir_src *src)
 {
    return nir_def_is_divergent_at_use_block(src->ssa, nir_src_get_block(src));
 }
@@ -2071,6 +2073,8 @@ typedef struct nir_cmat_call_instr {
    nir_cmat_call_op op;
 
    nir_function *callee;
+   nir_function *decode_vec_fn;
+
    int const_index[NIR_CMAT_CALL_MAX_CONST_INDEX];
 
    unsigned num_params;
@@ -3242,7 +3246,7 @@ nir_def_instr(const nir_def *def)
 #endif
 
 static inline nir_block *
-nir_def_block(nir_def *def)
+nir_def_block(const nir_def *def)
 {
    return nir_def_instr(def)->block;
 }
@@ -3535,6 +3539,13 @@ nir_alu_src_comp_get_uint(nir_alu_src src, unsigned comp, uint64_t *value)
    }
 
    return false;
+}
+
+static inline double
+nir_alu_src_comp_as_float(nir_alu_src src, unsigned comp)
+{
+   nir_scalar scalar = nir_scalar_resolved(src.src.ssa, src.swizzle[comp]);
+   return nir_scalar_as_float(scalar);
 }
 
 typedef struct nir_binding {
@@ -4712,7 +4723,8 @@ nir_call_instr *nir_call_instr_create(nir_shader *shader,
 int nir_cmat_call_op_params(nir_cmat_call_op op, nir_function *callee);
 nir_cmat_call_instr *nir_cmat_call_instr_create(nir_shader *shader,
                                                 nir_cmat_call_op op,
-                                                nir_function *callee);
+                                                nir_function *callee,
+                                                nir_function *decode_vec_fn);
 
 /** Creates a NIR texture instruction */
 nir_tex_instr *nir_tex_instr_create(nir_shader *shader, unsigned num_srcs);
@@ -6759,6 +6771,12 @@ typedef struct nir_lower_idiv_options {
     * division lowering
     */
    bool allow_fp16;
+
+   /* Correct 32-bit udiv in fp32.  For hardware where umul_high
+    * expands and frcp/ffma are one instruction.  Reciprocal nudged
+    * down 8 ulp.  Holds for rcp error in [-128, +8] ulp.
+    */
+   bool fp32_udiv_correction;
 } nir_lower_idiv_options;
 
 bool nir_lower_idiv(nir_shader *shader, const nir_lower_idiv_options *options);
@@ -7188,8 +7206,8 @@ typedef enum {
    nir_move_load_frag_coord =          BITFIELD_BIT(22),
 
    /* The following options only impact load_global/ubo/ssbo. */
-   nir_move_only_convergent =          BITFIELD_BIT(30),
-   nir_move_only_divergent =           BITFIELD_BIT(31),
+   nir_move_only_convergent =          BITFIELD_BIT(23),
+   nir_move_only_divergent =           BITFIELD_BIT(24),
 
    nir_move_all =
       nir_move_const_undef | nir_move_alu | nir_move_copies |
@@ -7716,11 +7734,13 @@ struct nir_calc_tensor_info {
    uint32_t col_imm_offset;
    uint8_t view_permutations[NIR_TENSOR_VIEW_MAX_PERMUTATIONS];
    bool view_has_dims;
+   bool use_vec_decode;
    struct glsl_cmat_description desc;
    nir_tensor_clamp_mode clamp_mode;
    nir_if *clipped_if;
    nir_def *do_clamp;
    nir_function *decode_fnptr;
+   nir_function *decode_vec_fnptr;
 };
 
 void nir_calc_tensor_derefs_init(nir_builder *b, struct nir_calc_tensor_info *info,

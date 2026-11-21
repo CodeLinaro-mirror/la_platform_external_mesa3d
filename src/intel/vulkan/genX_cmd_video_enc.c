@@ -117,6 +117,62 @@ anv_vdenc_h265_picture_type(StdVideoH265PictureType pic_type)
    }
 }
 
+struct anv_intra_refresh {
+   bool enable;
+   bool column;
+   uint32_t cycle;
+   uint32_t blocks;
+   uint32_t region_size;
+   uint32_t pos;
+   uint32_t size;
+};
+
+static struct anv_intra_refresh
+anv_video_intra_refresh(const struct anv_cmd_buffer *cmd,
+                        const VkVideoEncodeInfoKHR *enc_info,
+                        uint32_t width_in_blocks, uint32_t height_in_blocks,
+                        uint32_t align_blocks)
+{
+   struct anv_intra_refresh ir = { 0 };
+   const VkVideoEncodeIntraRefreshInfoKHR *info =
+      vk_find_struct_const(enc_info->pNext, VIDEO_ENCODE_INTRA_REFRESH_INFO_KHR);
+   VkVideoEncodeIntraRefreshModeFlagBitsKHR mode = cmd->video.vid->vk.intra_refresh_mode;
+
+   if (!(enc_info->flags & VK_VIDEO_ENCODE_INTRA_REFRESH_BIT_KHR) || !info ||
+       mode == VK_VIDEO_ENCODE_INTRA_REFRESH_MODE_NONE_KHR ||
+       info->intraRefreshCycleDuration == 0)
+      return ir;
+
+   ir.column = mode == VK_VIDEO_ENCODE_INTRA_REFRESH_MODE_BLOCK_COLUMN_BASED_BIT_KHR;
+   ir.cycle = info->intraRefreshCycleDuration;
+   ir.blocks = ir.column ? width_in_blocks : height_in_blocks;
+   ir.region_size = align(DIV_ROUND_UP(ir.blocks, info->intraRefreshCycleDuration),
+                          align_blocks);
+   ir.pos = ir.region_size * info->intraRefreshIndex;
+   if (ir.pos >= ir.blocks)
+      return ir;
+
+   ir.size = MIN2(ir.region_size + align_blocks, ir.blocks - ir.pos);
+   ir.enable = true;
+   return ir;
+}
+
+static uint32_t
+anv_video_ref_dirty_regions(const VkVideoEncodeInfoKHR *enc_info, uint8_t slot_index)
+{
+   for (unsigned i = 0; i < enc_info->referenceSlotCount; i++) {
+      if (enc_info->pReferenceSlots[i].slotIndex != (int32_t)slot_index)
+         continue;
+
+      const VkVideoReferenceIntraRefreshInfoKHR *ref_ir =
+         vk_find_struct_const(enc_info->pReferenceSlots[i].pNext,
+                              VIDEO_REFERENCE_INTRA_REFRESH_INFO_KHR);
+      return ref_ir ? ref_ir->dirtyIntraRefreshRegions : 0;
+   }
+
+   return 0;
+}
+
 static uint32_t
 anv_video_encode_quantizer(const struct anv_video_session *vid,
                            uint32_t constant, uint32_t driver_default)
@@ -255,20 +311,30 @@ static void
 anv_video_emit_vd_control_state(struct anv_cmd_buffer *cmd)
 {
    anv_batch_emit(&cmd->batch, GENX(VD_CONTROL_STATE), v) {
+#if INTEL_WA_16021867713_GFX_VER
+      v.VDBOXPipelineArchitectureClockgateDisable =
+         intel_needs_workaround(cmd->device->info, 16021867713);
+#endif
       v.PipelineInitialization = true;
    }
 }
 
-#define ANV_H265_REENCODE_FIRST_SEGMENT_SIZE 16384
-#define ANV_H265_REENCODE_SEGMENT_SIZE       2048
+#define ANV_REENCODE_FIRST_SEGMENT_SIZE 16384
+#define ANV_REENCODE_SEGMENT_SIZE       2048
+/* The tile segment(for AV1) holds the tile tail(walker, flushes,
+ * tile bitstream size) and the next tile's AVP state including
+ * AVP_PIPE_BUF_ADDR_STATE, or the frame tail with the tile group
+ * obu_size.
+ */
+#define ANV_REENCODE_TILE_SEGMENT_SIZE  4096
 
-struct anv_h265_reencode {
+struct anv_reencode {
    struct anv_batch parent;
    bool in_segment;
 };
 
 static VkResult
-anv_h265_reencode_extend(struct anv_batch *batch, uint32_t size, void *data)
+anv_reencode_extend(struct anv_batch *batch, uint32_t size, void *data)
 {
    struct anv_cmd_buffer *cmd = data;
 
@@ -277,9 +343,9 @@ anv_h265_reencode_extend(struct anv_batch *batch, uint32_t size, void *data)
 }
 
 static void
-anv_h265_reencode_begin(struct anv_cmd_buffer *cmd,
-                        struct anv_h265_reencode *reencode,
-                        uint32_t size)
+anv_reencode_begin(struct anv_cmd_buffer *cmd,
+                   struct anv_reencode *reencode,
+                   uint32_t size)
 {
    struct anv_video_session *vid = cmd->video.vid;
    struct anv_state state = anv_cmd_buffer_alloc_temporary_state(cmd, size, 64);
@@ -292,7 +358,7 @@ anv_h265_reencode_begin(struct anv_cmd_buffer *cmd,
    anv_batch_set_storage(&cmd->batch,
                          anv_cmd_buffer_temporary_state_address(cmd, state),
                          state.map, state.alloc_size);
-   cmd->batch.extend_cb = anv_h265_reencode_extend;
+   cmd->batch.extend_cb = anv_reencode_extend;
    cmd->batch.user_data = cmd;
 
    anv_batch_emit(&cmd->batch, GENX(MI_CONDITIONAL_BATCH_BUFFER_END), cbbe) {
@@ -306,8 +372,8 @@ anv_h265_reencode_begin(struct anv_cmd_buffer *cmd,
 }
 
 static void
-anv_h265_reencode_end(struct anv_cmd_buffer *cmd,
-                      struct anv_h265_reencode *reencode)
+anv_reencode_end(struct anv_cmd_buffer *cmd,
+                 struct anv_reencode *reencode)
 {
    if (!reencode->in_segment)
       return;
@@ -333,7 +399,7 @@ anv_h265_reencode_end(struct anv_cmd_buffer *cmd,
 }
 
 static void
-anv_video_emit_brc_slb_jump(struct anv_cmd_buffer *cmd, uint32_t offset)
+anv_video_emit_brc_slb_jump(struct anv_cmd_buffer *cmd, uint32_t buf_id, uint32_t offset)
 {
    const struct anv_video_session *vid = cmd->video.vid;
 
@@ -341,20 +407,22 @@ anv_video_emit_brc_slb_jump(struct anv_cmd_buffer *cmd, uint32_t offset)
       bbs.SecondLevelBatchBuffer = Secondlevelbatch;
       bbs.AddressSpaceIndicator = ASI_PPGTT;
       bbs.BatchBufferStartAddress =
-         anv_address_add(ANV_VID_MEM_ADDR(vid, ANV_VID_MEM_BRC_EXEC_SLB), offset);
+         anv_address_add(ANV_VID_MEM_ADDR(vid, buf_id), offset);
    }
 }
 
 static void
-anv_h265_emit_slb_jump(struct anv_cmd_buffer *cmd,
-                       struct anv_h265_reencode *reencode,
-                       uint32_t offset)
+anv_video_emit_brc_slb_jump_reencode(struct anv_cmd_buffer *cmd,
+                                     struct anv_reencode *reencode,
+                                     uint32_t buf_id,
+                                     uint32_t offset,
+                                     uint32_t segment_size)
 {
-   anv_video_emit_brc_slb_jump(cmd, offset);
+   anv_video_emit_brc_slb_jump(cmd, buf_id, offset);
 
    if (reencode) {
-      anv_h265_reencode_end(cmd, reencode);
-      anv_h265_reencode_begin(cmd, reencode, ANV_H265_REENCODE_SEGMENT_SIZE);
+      anv_reencode_end(cmd, reencode);
+      anv_reencode_begin(cmd, reencode, segment_size);
    }
 }
 #endif
@@ -436,6 +504,7 @@ struct anv_vdenc_pipe_buf {
    struct anv_address pak_obj;
    struct anv_address tile_row_store;
    struct anv_address cu_count;
+   uint32_t ipdl_cache_offset;
 };
 
 static void
@@ -556,8 +625,11 @@ anv_vdenc_emit_pipe_buf_addr_state(struct anv_cmd_buffer *cmd,
 #endif
 
 #if GFX_VERx10 == 125
+      vdenc_buf.IntraPredictionRowStoreBuffer.Address =
+         (struct anv_address) { NULL, p->ipdl_cache_offset };
       vdenc_buf.IntraPredictionRowStoreBuffer.PictureFields =
-         ANV_VID_PIC(cmd->device, NULL);
+         ANV_VID_PIC(cmd->device, NULL,
+                     .CacheSelect = p->ipdl_cache_offset != 0);
       vdenc_buf.ColocatedMVAVCWriteBuffer.Address = p->col_mv_avc_write;
       vdenc_buf.ColocatedMVAVCWriteBuffer.PictureFields =
          ANV_VID_PIC(cmd->device, p->col_mv_avc_write.bo);
@@ -781,10 +853,18 @@ anv_h264_emit_mfx_pipe_buf_addr_state(struct anv_cmd_buffer *cmd,
       buf.StreamOutDataDestinationAttributes =
          ANV_VID_ATTR(cmd->device, buf.StreamOutDataDestinationAddress.bo);
 
+#if GFX_VERx10 == 125
+      buf.IntraRowStoreScratchBufferAddress =
+         (struct anv_address) { NULL, ANV_H264_ROWSTORE_IPDL_OFFSET };
+      buf.IntraRowStoreScratchBufferAttributes =
+         ANV_VID_ATTR(cmd->device, NULL,
+                      .RowStoreScratchBufferCacheSelect = 1);
+#else
       buf.IntraRowStoreScratchBufferAddress =
          ANV_VID_MEM_ADDR(vid, ANV_VID_MEM_H264_INTRA_ROW_STORE);
       buf.IntraRowStoreScratchBufferAttributes =
          ANV_VID_ATTR(cmd->device, buf.IntraRowStoreScratchBufferAddress.bo);
+#endif
 
       buf.DeblockingFilterRowStoreScratchAddress =
          ANV_VID_MEM_ADDR(vid, ANV_VID_MEM_H264_DEBLOCK_FILTER_ROW_STORE);
@@ -1010,6 +1090,7 @@ anv_h264_emit_vdenc_pipe_buf_addr_state(struct anv_cmd_buffer *cmd,
          anv_image_dmv_top_address(base_ref_iv, base_ref_array_layer);
 
    buf.scaled_8x = anv_image_ds_4x_address(base_ref_iv, base_ref_array_layer);
+   buf.ipdl_cache_offset = ANV_H264_ROWSTORE_IPDL_OFFSET;
 #endif
 
    anv_vdenc_emit_pipe_buf_addr_state(cmd, &buf);
@@ -1185,6 +1266,11 @@ anv_h264_emit_vdenc_avc_img_state(struct anv_cmd_buffer *cmd,
    bool is_bframe = pic_type == STD_VIDEO_H264_PICTURE_TYPE_B;
    bool is_inter = is_bframe || pic_type == STD_VIDEO_H264_PICTURE_TYPE_P;
 
+   struct anv_intra_refresh ir = { 0 };
+   if (pic_type == STD_VIDEO_H264_PICTURE_TYPE_P)
+      ir = anv_video_intra_refresh(cmd, enc_info, sps->pic_width_in_mbs_minus1 + 1,
+                                   sps->pic_height_in_map_units_minus1 + 1, 1);
+
    if (!batch)
       batch = &cmd->batch;
 
@@ -1239,16 +1325,23 @@ anv_h264_emit_vdenc_avc_img_state(struct anv_cmd_buffer *cmd,
       }
    }
 
+   if (ir.enable) {
+      img.IntraRefreshMBPos = ir.pos;
+      img.IntraRefreshMBSizeMinusOne = ir.size - 1;
+      img.IntraRefreshEnableRollingIEnable = true;
+      img.IntraRefreshMode = ir.column;
+   }
+
    /* h264_vdenc_avc_img_state[targetUsage - 1][type][...];
     * TargetUsage is fixed to 4 (Normal/Balanced; 1 = Quality, 7 = Speed).
     * type 0 = I, 1 = P, 2 = B non-ref, 3 = B ref.
     *
-    * TODO: the rest, intra-refresh / A-stepping / Wa_18011246551 / stream-in
-    * are all 0 for now.
+    * TODO: the rest, A-stepping / Wa_18011246551 / stream-in are all 0 for now.
     */
    uint8_t img_type = !is_inter ? 0 : !is_bframe ? 1 :
                       (enc_info->pSetupReferenceSlot ? 3 : 2);
-   const uint32_t *cost = h264_vdenc_avc_img_state[4 - 1][img_type][0][0][0][0];
+   uint8_t ir_type = !ir.enable ? 0 : ir.column ? 1 : 2;
+   const uint32_t *cost = h264_vdenc_avc_img_state[4 - 1][img_type][ir_type][0][0][0];
 
    uint32_t *dw = anv_batch_emitn(batch, 20, GENX(VDENC_AVC_IMG_STATE));
    GENX(VDENC_AVC_IMG_STATE_pack)(batch, dw, &img);
@@ -1272,6 +1365,11 @@ anv_h264_emit_vdenc_img_state(struct anv_cmd_buffer *cmd,
    const StdVideoH264PictureParameterSet *pps = anv_h264_pps(cmd, enc_info);
    const StdVideoEncodeH264ReferenceListsInfo *ref_list_info = frame_info->pStdPictureInfo->pRefLists;
    StdVideoH264PictureType pic_type = frame_info->pStdPictureInfo->primary_pic_type;
+
+   struct anv_intra_refresh ir = { 0 };
+   if (pic_type == STD_VIDEO_H264_PICTURE_TYPE_P)
+      ir = anv_video_intra_refresh(cmd, enc_info, sps->pic_width_in_mbs_minus1 + 1,
+                                   sps->pic_height_in_map_units_minus1 + 1, 1);
 
    uint8_t     mode_cost[12];
    uint8_t     mv_cost[8];
@@ -1382,6 +1480,20 @@ anv_h264_emit_vdenc_img_state(struct anv_cmd_buffer *cmd,
       vdenc_img.Mode9Cost = mode_cost[9];
       vdenc_img.RefIDCost = mode_cost[10];
       vdenc_img.ChromaIntraModeCost = mode_cost[11];
+
+      if (ir.enable) {
+         vdenc_img.IntraRefreshMBPosition = ir.pos;
+         vdenc_img.IntraRefreshMBSize = ir.size - 1;
+         vdenc_img.IntraRefreshEnableRollingIEnable = true;
+         vdenc_img.IntraRefreshMode = ir.column;
+#if GFX_VER == 12
+         /* Wa_18011246551 */
+         if (ir.column) {
+            vdenc_img.AVCIntra4x4ModeMask = 0x88;
+            vdenc_img.AVCIntra8x8ModeMask = 0xbd;
+         }
+#endif
+      }
    }
 }
 #endif
@@ -1880,7 +1992,7 @@ anv_h264_brc_init_update(struct anv_cmd_buffer *cmd,
    anv_h264_brc_emit_huc_update(cmd, frame_info, 0, brc_input_slb);
 
    /* The encode PAK reads the HuC-patched image state from the SLBB. */
-   anv_video_emit_brc_slb_jump(cmd, 0);
+   anv_video_emit_brc_slb_jump(cmd, ANV_VID_MEM_BRC_EXEC_SLB, 0);
 }
 
 static void
@@ -2186,6 +2298,68 @@ anv_h265_frame_size(const StdVideoH265SequenceParameterSet *sps,
 
    *width_in_pix = frame_width_in_min_cb << (sps->log2_min_luma_coding_block_size_minus3 + 3);
    *height_in_pix = frame_height_in_min_cb << (sps->log2_min_luma_coding_block_size_minus3 + 3);
+}
+
+static void
+anv_h265_frame_size_in_ctb(const StdVideoH265SequenceParameterSet *sps,
+                           uint32_t *ctb_w, uint32_t *ctb_h)
+{
+   uint32_t width_in_pix, height_in_pix;
+   anv_h265_frame_size(sps, &width_in_pix, &height_in_pix);
+   uint32_t ctb_size = 1 << (sps->log2_diff_max_min_luma_coding_block_size +
+                             sps->log2_min_luma_coding_block_size_minus3 + 3);
+
+   *ctb_w = DIV_ROUND_UP(width_in_pix, ctb_size);
+   *ctb_h = DIV_ROUND_UP(height_in_pix, ctb_size);
+}
+
+static uint32_t
+anv_h265_slice_start_ctb(const VkVideoEncodeH265PictureInfoKHR *frame_info,
+                         uint32_t ctb_w, uint32_t ctb_h, uint32_t slice_id)
+{
+   const VkVideoEncodeH265NaluSliceSegmentInfoKHR *slices =
+      frame_info->pNaluSliceSegmentEntries;
+   const uint32_t num_slices = frame_info->naluSliceSegmentEntryCount;
+
+   /* Slice segments have to start on a CTB row, so there can't be more of
+    * them than CTB rows.
+    */
+   assert(num_slices <= ctb_h);
+
+   if (slice_id >= num_slices)
+      return ctb_w * ctb_h;
+
+   for (uint32_t i = 0; i < num_slices; i++) {
+      uint32_t addr = slices[i].pStdSliceSegmentHeader->slice_segment_address;
+      bool in_order = i == 0 ? addr == 0 :
+         addr > slices[i - 1].pStdSliceSegmentHeader->slice_segment_address;
+
+      if (!in_order || addr >= ctb_w * ctb_h || addr % ctb_w != 0)
+         return (slice_id * ctb_h / num_slices) * ctb_w;
+   }
+
+   return slices[slice_id].pStdSliceSegmentHeader->slice_segment_address;
+}
+
+/* The slice segment header as we encode it, with the placement from
+ * anv_h265_slice_start_ctb(). The BRC SLB layout and the PAK insert object
+ * have to use the same header.
+ */
+static StdVideoEncodeH265SliceSegmentHeader
+anv_h265_slice_segment_header(const VkVideoEncodeH265PictureInfoKHR *frame_info,
+                              const StdVideoH265SequenceParameterSet *sps,
+                              uint32_t slice_id)
+{
+   uint32_t ctb_w, ctb_h;
+   anv_h265_frame_size_in_ctb(sps, &ctb_w, &ctb_h);
+
+   StdVideoEncodeH265SliceSegmentHeader header =
+      *frame_info->pNaluSliceSegmentEntries[slice_id].pStdSliceSegmentHeader;
+   header.slice_segment_address =
+      anv_h265_slice_start_ctb(frame_info, ctb_w, ctb_h, slice_id);
+   header.flags.first_slice_segment_in_pic_flag = slice_id == 0;
+
+   return header;
 }
 
 static uint32_t
@@ -3178,6 +3352,37 @@ anv_h265_emit_vdenc_cmd2(struct anv_cmd_buffer *cmd,
 #endif
       cmd2.TilingEnable = pps->flags.tiles_enabled_flag;
 
+      if (frame_info->pStdPictureInfo->pic_type == STD_VIDEO_H265_PICTURE_TYPE_P) {
+         uint32_t ctb_size = 1 << (sps->log2_diff_max_min_luma_coding_block_size +
+                                   sps->log2_min_luma_coding_block_size_minus3 + 3);
+         struct anv_intra_refresh ir =
+            anv_video_intra_refresh(cmd, enc_info, DIV_ROUND_UP(width_in_pix, 32),
+                                    DIV_ROUND_UP(height_in_pix, 32),
+                                    MAX2(ctb_size / 32, 1));
+
+         if (ir.enable) {
+            uint32_t boundary[3] = { 0 };
+
+            for (unsigned i = 0;
+                 i < ref_lists->num_ref_idx_l0_active_minus1 + 1 && i < ARRAY_SIZE(boundary);
+                 i++) {
+               uint32_t dirty = anv_video_ref_dirty_regions(enc_info, ref_lists->RefPicList0[i]);
+               uint32_t clean = dirty < ir.cycle ?
+                                MIN2((ir.cycle - dirty) * ir.region_size, ir.blocks) : 0;
+
+               boundary[i] = clean ? clean - 1 : 0;
+            }
+
+            cmd2.IntraRefreshPos = ir.pos;
+            cmd2.IntraRefreshMBSizeMinusOne = ir.size - 1;
+            cmd2.IntraRefreshMode = ir.column;
+            cmd2.IntraRefreshEnable = true;
+            cmd2.IntraRefreshBoundaryRef0 = boundary[0];
+            cmd2.IntraRefreshBoundaryRef1 = boundary[1];
+            cmd2.IntraRefreshBoundaryRef2 = boundary[2];
+         }
+      }
+
       if (anv_vdenc_h265_picture_type(frame_info->pStdPictureInfo->pic_type) != 0) {
          /* Handle GPB(Generalized P and B frames) */
          if (frame_info->pStdPictureInfo->pic_type == STD_VIDEO_H265_PICTURE_TYPE_P) {
@@ -3405,7 +3610,6 @@ anv_h265_emit_hcp_slice_state(struct anv_cmd_buffer *cmd,
    const StdVideoH265PictureParameterSet *pps = anv_h265_pps(cmd, enc_info);
    const VkVideoEncodeH265NaluSliceSegmentInfoKHR *nalu = &frame_info->pNaluSliceSegmentEntries[slice_id];
    const StdVideoEncodeH265SliceSegmentHeader *slice_header = nalu->pStdSliceSegmentHeader;
-   const StdVideoEncodeH265SliceSegmentHeader *next_slice_header = NULL;
 
    bool is_last = (slice_id == frame_info->naluSliceSegmentEntryCount - 1);
    uint32_t slice_type = slice_header->slice_type % 5;
@@ -3414,28 +3618,24 @@ anv_h265_emit_hcp_slice_state(struct anv_cmd_buffer *cmd,
 
    assert(slice_qp >= 10 && slice_qp <= 51);
 
-   uint32_t width_in_pix, height_in_pix;
-   anv_h265_frame_size(sps, &width_in_pix, &height_in_pix);
-   uint32_t ctb_size = 1 << (sps->log2_diff_max_min_luma_coding_block_size +
-       sps->log2_min_luma_coding_block_size_minus3 + 3);
-   uint32_t ctb_w = DIV_ROUND_UP(width_in_pix, ctb_size);
-
-   if (!is_last)
-      next_slice_header = slice_header + 1;
+   uint32_t ctb_w, ctb_h;
+   anv_h265_frame_size_in_ctb(sps, &ctb_w, &ctb_h);
+   uint32_t start = anv_h265_slice_start_ctb(frame_info, ctb_w, ctb_h, slice_id);
+   uint32_t next = anv_h265_slice_start_ctb(frame_info, ctb_w, ctb_h, slice_id + 1);
 
    if (!batch)
       batch = &cmd->batch;
 
    anv_batch_emit(batch, GENX(HCP_SLICE_STATE), slice) {
-      slice.SliceHorizontalPosition = slice_header->slice_segment_address % ctb_w;
-      slice.SliceVerticalPosition = slice_header->slice_segment_address / ctb_w;
+      slice.SliceHorizontalPosition = start % ctb_w;
+      slice.SliceVerticalPosition = start / ctb_w;
 
       if (is_last) {
          slice.NextSliceHorizontalPosition = 0;
          slice.NextSliceVerticalPosition = 0;
       } else {
-         slice.NextSliceHorizontalPosition = next_slice_header->slice_segment_address % ctb_w;
-         slice.NextSliceVerticalPosition = next_slice_header->slice_segment_address / ctb_w;
+         slice.NextSliceHorizontalPosition = next % ctb_w;
+         slice.NextSliceVerticalPosition = next / ctb_w;
       }
 
       slice.SliceType = slice_type;
@@ -3512,8 +3712,8 @@ anv_h265_emit_hcp_slice_state(struct anv_cmd_buffer *cmd,
             hcp_transform_skip_coeffs_tbl[qp_idx][1][0][1][1] + 32;
       }
 
-      slice.OriginalSliceStartCtbX = slice_header->slice_segment_address % ctb_w;
-      slice.OriginalSliceStartCtbY = slice_header->slice_segment_address / ctb_w;
+      slice.OriginalSliceStartCtbX = start % ctb_w;
+      slice.OriginalSliceStartCtbY = start / ctb_w;
    }
 }
 
@@ -3527,11 +3727,11 @@ anv_h265_emit_slice_header(struct anv_cmd_buffer *cmd,
    const StdVideoH265VideoParameterSet *vps = anv_h265_vps(cmd, enc_info);
    const StdVideoH265SequenceParameterSet *sps = anv_h265_sps(cmd, enc_info);
    const StdVideoH265PictureParameterSet *pps = anv_h265_pps(cmd, enc_info);
-   const VkVideoEncodeH265NaluSliceSegmentInfoKHR *nalu =
-      &frame_info->pNaluSliceSegmentEntries[slice_id];
-   const StdVideoEncodeH265SliceSegmentHeader *slice_header = nalu->pStdSliceSegmentHeader;
    uint32_t slice_qp = anv_h265_slice_qp(cmd, enc_info, slice_id);
    uint32_t slice_qp_delta = slice_qp - (pps->init_qp_minus26 + 26);
+
+   StdVideoEncodeH265SliceSegmentHeader slice_header =
+      anv_h265_slice_segment_header(frame_info, sps, slice_id);
 
    uint8_t slice_header_data[256] = { 0, };
    size_t slice_header_data_len_in_bytes = 0;
@@ -3539,7 +3739,7 @@ anv_h265_emit_slice_header(struct anv_cmd_buffer *cmd,
                                      vps,
                                      sps,
                                      pps,
-                                     slice_header,
+                                     &slice_header,
                                      slice_qp_delta,
                                      &slice_header_data_len_in_bytes,
                                      &slice_header_data);
@@ -3622,27 +3822,17 @@ anv_h265_emit_vdenc_walker_state(struct anv_cmd_buffer *cmd,
 {
    const struct VkVideoEncodeH265PictureInfoKHR *frame_info = anv_h265_frame_info(enc_info);
    const StdVideoH265SequenceParameterSet *sps = anv_h265_sps(cmd, enc_info);
-   const VkVideoEncodeH265NaluSliceSegmentInfoKHR *nalu = &frame_info->pNaluSliceSegmentEntries[slice_id];
-   const StdVideoEncodeH265SliceSegmentHeader *slice_header = nalu->pStdSliceSegmentHeader;
    uint32_t width_in_pix, height_in_pix;
    anv_h265_frame_size(sps, &width_in_pix, &height_in_pix);
-   uint32_t ctb_size = 1 << (sps->log2_diff_max_min_luma_coding_block_size +
-       sps->log2_min_luma_coding_block_size_minus3 + 3);
-   uint32_t ctb_w = DIV_ROUND_UP(width_in_pix, ctb_size);
-   uint32_t ctb_h = DIV_ROUND_UP(height_in_pix, ctb_size);
+   uint32_t ctb_w, ctb_h;
+   anv_h265_frame_size_in_ctb(sps, &ctb_w, &ctb_h);
+   uint32_t start = anv_h265_slice_start_ctb(frame_info, ctb_w, ctb_h, slice_id);
+   uint32_t next = anv_h265_slice_start_ctb(frame_info, ctb_w, ctb_h, slice_id + 1);
 
    anv_batch_emit(&cmd->batch, GENX(VDENC_WALKER_STATE), vdenc_walker) {
-      uint32_t slice_block_rows = DIV_ROUND_UP(height_in_pix, ANV_MAX_H265_CTB_SIZE);
-      uint32_t slice_block_cols = DIV_ROUND_UP(width_in_pix, ANV_MAX_H265_CTB_SIZE);
-      uint32_t num_ctu_in_slice = slice_block_cols * slice_block_rows;
-
-      vdenc_walker.MBLCUStartYPosition = slice_header->slice_segment_address % ctb_w;
-      vdenc_walker.NextSliceMBLCUStartXPosition =
-         (slice_header->slice_segment_address + num_ctu_in_slice) / ctb_h;
-      vdenc_walker.NextSliceMBStartYPosition =
-         (slice_header->slice_segment_address + num_ctu_in_slice) / ctb_w;
-      vdenc_walker.NextSliceMBLCUStartXPosition =
-         (slice_header->slice_segment_address + num_ctu_in_slice) / ctb_h;
+      vdenc_walker.MBLCUStartYPosition = start / ctb_w;
+      vdenc_walker.NextSliceMBLCUStartXPosition = next / ctb_h;
+      vdenc_walker.NextSliceMBStartYPosition = next / ctb_w;
 #if GFX_VERx10 < 125
       vdenc_walker.TileWidth = width_in_pix - 1;
       vdenc_walker.TileHeight = height_in_pix - 1;
@@ -3814,8 +4004,8 @@ anv_h265_encode_video(struct anv_cmd_buffer *cmd, const VkVideoEncodeInfoKHR *en
    anv_video_emit_mi_flush_dw(cmd, true);
    anv_video_emit_force_wakeup(cmd, true);
    for (uint32_t pass = 0; pass < num_passes; pass++) {
-      struct anv_h265_reencode reencode_state;
-      struct anv_h265_reencode *reencode = NULL;
+      struct anv_reencode reencode_state;
+      struct anv_reencode *reencode = NULL;
 
       if (brc_enabled) {
          if (pass == 0 && (vid->rc.frame_counter == 0 || vid->rc.brc_reset))
@@ -3853,8 +4043,8 @@ anv_h265_encode_video(struct anv_cmd_buffer *cmd, const VkVideoEncodeInfoKHR *en
              * returns to the first level batch.
              */
             reencode = &reencode_state;
-            anv_h265_reencode_begin(cmd, reencode,
-                                    ANV_H265_REENCODE_FIRST_SEGMENT_SIZE);
+            anv_reencode_begin(cmd, reencode,
+                               ANV_REENCODE_FIRST_SEGMENT_SIZE);
          }
       }
 
@@ -3877,7 +4067,10 @@ anv_h265_encode_video(struct anv_cmd_buffer *cmd, const VkVideoEncodeInfoKHR *en
       anv_h265_emit_vdenc_pipe_buf_addr_state(cmd, enc_info, is_low_delay);
 
       if (brc_enabled) {
-         anv_h265_emit_slb_jump(cmd, reencode, ANV_H265_BRC_SLB_GROUP1_SIZE);
+         anv_video_emit_brc_slb_jump_reencode(cmd, reencode,
+               ANV_VID_MEM_BRC_EXEC_SLB,
+               ANV_H265_BRC_SLB_GROUP1_SIZE,
+               ANV_REENCODE_SEGMENT_SIZE);
       } else {
          anv_h265_emit_vdenc_cmd1(cmd, NULL, enc_info);
          anv_h265_emit_hcp_pic_state(cmd, NULL, enc_info);
@@ -3900,9 +4093,15 @@ anv_h265_encode_video(struct anv_cmd_buffer *cmd, const VkVideoEncodeInfoKHR *en
          anv_h265_emit_hcp_ref_idx_state(cmd, enc_info, slice_id, dpb_idx);
 
          if (brc_enabled) {
-            anv_h265_emit_slb_jump(cmd, reencode, slb_layout.slice_start[slice_id]);
+            anv_video_emit_brc_slb_jump_reencode(cmd, reencode,
+                  ANV_VID_MEM_BRC_EXEC_SLB,
+                  slb_layout.slice_start[slice_id],
+                  ANV_REENCODE_SEGMENT_SIZE);
 #if GFX_VERx10 >= 125
-            anv_h265_emit_slb_jump(cmd, reencode, slb_layout.slice_data_start[slice_id]);
+            anv_video_emit_brc_slb_jump_reencode(cmd, reencode,
+                  ANV_VID_MEM_BRC_EXEC_SLB,
+                  slb_layout.slice_data_start[slice_id],
+                  ANV_REENCODE_SEGMENT_SIZE);
 #endif
          } else {
             anv_h265_emit_hcp_weightoffset_state(cmd, NULL, enc_info, slice_id);
@@ -3927,7 +4126,7 @@ anv_h265_encode_video(struct anv_cmd_buffer *cmd, const VkVideoEncodeInfoKHR *en
       }
 
       if (reencode)
-         anv_h265_reencode_end(cmd, reencode);
+         anv_reencode_end(cmd, reencode);
    }
 #endif // GFX_VER >= 12
 }
@@ -4459,6 +4658,10 @@ static void
 anv_av1_emit_avp_vd_control_state(struct anv_cmd_buffer *cmd)
 {
    anv_batch_emit(&cmd->batch, GENX(AVP_VD_CONTROL_STATE), v) {
+#if INTEL_WA_16021867713_GFX_VER
+      v.VDControlState.VDBOXPipelineArchitectureClockgateDisable =
+         intel_needs_workaround(cmd->device->info, 16021867713);
+#endif
       v.VDControlState.PipelineInitialization = true;
    }
 }
@@ -5675,15 +5878,6 @@ anv_av1_patch_tile_group_obu_size(struct anv_cmd_buffer *cmd,
    mi_store(&b, mi_mem32(tg_leb128_addr), anv_av1_mi_leb128_4bytes(&b, tile_bytes));
 }
 
-static void
-anv_av1_brc_emit_slb_jump(struct anv_cmd_buffer *cmd, struct anv_address addr)
-{
-   anv_batch_emit(&cmd->batch, GENX(MI_BATCH_BUFFER_START), bbs) {
-      bbs.SecondLevelBatchBuffer = Secondlevelbatch;
-      bbs.AddressSpaceIndicator = ASI_PPGTT;
-      bbs.BatchBufferStartAddress = addr;
-   }
-}
 #endif
 
 static void
@@ -5760,6 +5954,9 @@ anv_av1_encode_video(struct anv_cmd_buffer *cmd, const VkVideoEncodeInfoKHR *enc
    anv_video_emit_force_wakeup(cmd, false);
 
    for (uint32_t pass = 0; pass < num_passes; pass++) {
+      struct anv_reencode reencode_state;
+      struct anv_reencode *reencode = NULL;
+
       if (brc_enabled) {
          if (pass == 0 && brc_init)
             anv_av1_brc_emit_huc_init(cmd, brc_init_dmem);
@@ -5768,8 +5965,14 @@ anv_av1_encode_video(struct anv_cmd_buffer *cmd, const VkVideoEncodeInfoKHR *enc
                                      brc_input_slb[pass], brc_const_data,
                                      brc_pak_insert);
 
-         /* TODO: skip the second pass with MI_CONDITIONAL_BATCH_BUFFER_END
-          * on HUC_STATUS like media-driver, see the HEVC BRC path */
+         /* Run the PAK only pass only when the HuC sets the re-encode bit,
+          * see the HEVC BRC path. Every SLB jump ends a segment.
+          */
+         if (pass > 0) {
+            reencode = &reencode_state;
+            anv_reencode_begin(cmd, reencode,
+                               ANV_REENCODE_FIRST_SEGMENT_SIZE);
+         }
       }
 
       anv_vdenc_emit_control_state(cmd);
@@ -5799,10 +6002,15 @@ anv_av1_encode_video(struct anv_cmd_buffer *cmd, const VkVideoEncodeInfoKHR *enc
          anv_av1_emit_avp_ind_obj_base_addr_state(cmd, enc_info);
 
          if (brc_enabled) {
-            anv_av1_brc_emit_slb_jump(cmd,
+            anv_video_emit_brc_slb_jump_reencode(cmd, reencode,
+                  ANV_VID_MEM_BRC_EXEC_SLB,
+                  tile_idx == 0 ? ANV_AV1_BRC_SLB_PIC_STATE_OFFSET :
+                                  ANV_AV1_BRC_SLB_PIC_STATE2_OFFSET,
+                  ANV_REENCODE_SEGMENT_SIZE);
+
                anv_address_add(ANV_VID_MEM_ADDR(vid, ANV_VID_MEM_BRC_EXEC_SLB),
                                tile_idx == 0 ? ANV_AV1_BRC_SLB_PIC_STATE_OFFSET :
-                                               ANV_AV1_BRC_SLB_PIC_STATE2_OFFSET));
+                                               ANV_AV1_BRC_SLB_PIC_STATE2_OFFSET);
          } else {
             anv_av1_emit_avp_pic_state(cmd, NULL, enc_info, &layout, tile_idx, false);
          }
@@ -5810,7 +6018,8 @@ anv_av1_encode_video(struct anv_cmd_buffer *cmd, const VkVideoEncodeInfoKHR *enc
          anv_av1_emit_avp_inter_pred_state(cmd);
 
          if (brc_enabled) {
-            anv_av1_brc_emit_slb_jump(cmd, ANV_VID_MEM_ADDR(vid, ANV_VID_MEM_BRC_EXEC_SLB));
+            anv_video_emit_brc_slb_jump_reencode(cmd, reencode,
+                  ANV_VID_MEM_BRC_EXEC_SLB, 0, ANV_REENCODE_SEGMENT_SIZE);
          } else {
             anv_av1_emit_avp_segment_state(cmd, NULL, enc_info);
             anv_av1_emit_avp_inloop_filter_state(cmd, NULL, enc_info, false);
@@ -5822,8 +6031,8 @@ anv_av1_encode_video(struct anv_cmd_buffer *cmd, const VkVideoEncodeInfoKHR *enc
             size_t hdr_size;
 
             if (brc_enabled) {
-               anv_av1_brc_emit_slb_jump(cmd,
-                  ANV_VID_MEM_ADDR(vid, ANV_VID_MEM_AV1_BRC_PAK_INSERT_OUT));
+               anv_video_emit_brc_slb_jump_reencode(cmd, reencode,
+                     ANV_VID_MEM_AV1_BRC_PAK_INSERT_OUT, 0, ANV_REENCODE_SEGMENT_SIZE);
                hdr_size = brc_hdr_size;
             } else {
                hdr_size = anv_av1_emit_frame_header(cmd, NULL, enc_info, false, NULL);
@@ -5836,9 +6045,8 @@ anv_av1_encode_video(struct anv_cmd_buffer *cmd, const VkVideoEncodeInfoKHR *enc
          anv_vdenc_emit_weightsoffsets_state(cmd, NULL, true);
 
          if (brc_enabled) {
-            anv_av1_brc_emit_slb_jump(cmd,
-               anv_address_add(ANV_VID_MEM_ADDR(vid, ANV_VID_MEM_BRC_EXEC_SLB),
-                               ANV_AV1_BRC_SLB_CMD1_OFFSET));
+            anv_video_emit_brc_slb_jump_reencode(cmd, reencode,
+                  ANV_VID_MEM_BRC_EXEC_SLB, ANV_AV1_BRC_SLB_CMD1_OFFSET, ANV_REENCODE_SEGMENT_SIZE);
          } else {
             anv_av1_emit_vdenc_cmd1(cmd, NULL, enc_info);
          }
@@ -5850,9 +6058,8 @@ anv_av1_encode_video(struct anv_cmd_buffer *cmd, const VkVideoEncodeInfoKHR *enc
          lcu_tile_offset += DIV_ROUND_UP(2 * 4 * geom.tile_w_sb * geom.tile_h_sb * (5 + max_cu * 8), 64);
 
          if (brc_enabled) {
-            anv_av1_brc_emit_slb_jump(cmd,
-               anv_address_add(ANV_VID_MEM_ADDR(vid, ANV_VID_MEM_BRC_EXEC_SLB),
-                               ANV_AV1_BRC_SLB_CMD2_OFFSET));
+            anv_video_emit_brc_slb_jump_reencode(cmd, reencode,
+                  ANV_VID_MEM_BRC_EXEC_SLB, ANV_AV1_BRC_SLB_CMD2_OFFSET, ANV_REENCODE_TILE_SEGMENT_SIZE);
          } else {
             anv_av1_emit_vdenc_cmd2(cmd, NULL, enc_info);
          }
@@ -5865,6 +6072,9 @@ anv_av1_encode_video(struct anv_cmd_buffer *cmd, const VkVideoEncodeInfoKHR *enc
 
       anv_av1_emit_avp_pipeline_flush(cmd);
       anv_av1_patch_tile_group_obu_size(cmd, &layout, tg_leb128_addr, tg_payload_prefix);
+
+      if (reencode)
+         anv_reencode_end(cmd, reencode);
    }
 
    if (brc_enabled)

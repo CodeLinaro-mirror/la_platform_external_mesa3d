@@ -1045,7 +1045,8 @@ ethosu_lower_fully_connected(struct ethosu_subgraph *subgraph,
 
    lower_conv_common(subgraph, &conv_operation, &flat_input,
                      weight,
-                     (int32_t *)poperation->fcon.bias_tensor->data,
+                     poperation->fcon.bias_tensor ?
+                        (int32_t *)poperation->fcon.bias_tensor->data : NULL,
                      operation);
    set_full_activation_range(operation);
    if (poperation->fcon.relu)
@@ -2894,6 +2895,11 @@ ethosu_lower_resize_bilinear(struct ethosu_subgraph *subgraph,
 
    set_feature_map(subgraph, input, &ifm);
    set_feature_map(subgraph, output, &ofm);
+
+   if (!memcmp(input->dims, output->dims, sizeof(input->dims))) {
+      ethosu_append_pool_nop(subgraph, &ifm, &ofm);
+      return;
+   }
 
    if (input->dims[1] == 1 && input->dims[2] == 1) {
       struct pipe_tensor scalar = {
