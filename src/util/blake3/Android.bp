@@ -40,14 +40,14 @@ cc_defaults {
 
 cc_library_static {
     name: "blake3",
-    vendor: true,
     c_std: "c11",
+    vendor: true,
     host_supported: true,
     defaults: [
-        "aosp_mesa3d_c_link_args",
-        "aosp_mesa3d_c_project_args",
         "blake3_c_flags",
         "blake3_x86_no_simd_defs",
+        "aosp_mesa3d_c_link_args",
+        "aosp_mesa3d_c_project_args",
     ],
     srcs: [
         "blake3.c",

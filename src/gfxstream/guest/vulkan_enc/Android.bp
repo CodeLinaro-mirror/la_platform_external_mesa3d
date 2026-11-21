@@ -22,7 +22,6 @@ filegroup {
         "GfxStreamVulkanConnection.cpp",
         "HostVisibleMemoryVirtualization.cpp",
         "ResourceTracker.cpp",
-        "Resources.cpp",
         "Validation.cpp",
         "VulkanStreamGuest.cpp",
         "gfxstream_vk_private.cpp",
@@ -57,7 +56,7 @@ genrule {
         "--proto --weak --out-h $(location " +
         "src/gfxstream/guest/vulkan_enc/gfxstream_vk_entrypoints.h) --out-c " +
         "$(genDir)/src/gfxstream/guest/vulkan_enc/gfxstream_vk_entrypoints.c " +
-        "--prefix gfxstream_vk --beta false",
+        "--prefix gfxstream_vk",
 }
 
 genrule {
@@ -76,7 +75,7 @@ genrule {
         "$(genDir)/src/gfxstream/guest/vulkan_enc/gfxstream_vk_entrypoints.h " +
         "--out-c $(location " +
         "src/gfxstream/guest/vulkan_enc/gfxstream_vk_entrypoints.c) --prefix " +
-        "gfxstream_vk --beta false",
+        "gfxstream_vk",
 }
 
 cc_library_headers {

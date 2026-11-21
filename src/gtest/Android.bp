@@ -16,8 +16,8 @@ package {
 
 cc_library_static {
     name: "gtest",
-    vendor: true,
     cpp_std: "c++17",
+    vendor: true,
     host_supported: true,
     defaults: [
         "aosp_mesa3d_cpp_link_args",

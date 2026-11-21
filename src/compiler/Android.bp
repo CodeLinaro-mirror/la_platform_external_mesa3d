@@ -106,16 +106,16 @@ cc_defaults {
 
 cc_library_static {
     name: "compiler",
-    vendor: true,
     c_std: "c11",
+    vendor: true,
     host_supported: true,
     defaults: [
+        "compiler_c_flags",
         "_trial_msvc",
         "_trial_soong_c",
+        "no_override_init_args",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
-        "compiler_c_flags",
-        "no_override_init_args",
     ],
     header_libs: [
         "inc_compiler",
