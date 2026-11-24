@@ -252,20 +252,20 @@ cc_defaults {
 
 cc_library_static {
     name: "freedreno_ir3",
-    vendor: true,
     c_std: "c11",
     cpp_std: "c++17",
+    vendor: true,
     defaults: [
+        "freedreno_ir3_c_flags",
+        "freedreno_ir3_cpp_flags",
         "_trial_c",
         "_trial_soong_c",
         "_trial_soong_cpp",
+        "no_override_init_args",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
         "aosp_mesa3d_cpp_link_args",
         "aosp_mesa3d_cpp_project_args",
-        "freedreno_ir3_c_flags",
-        "freedreno_ir3_cpp_flags",
-        "no_override_init_args",
     ],
     header_libs: select((arch(), os()), {
         ("arm64", "android"): [
@@ -296,7 +296,6 @@ cc_library_static {
     ],
     srcs: select((arch(), os()), {
         ("arm64", "android"): [
-            ":ir3-isa_impl",
             ":ir3_lexer.c",
             ":ir3_nir_branch_and_or_not.c",
             ":ir3_nir_imul.c",
@@ -387,7 +386,6 @@ cc_library_static {
             "libnativewindow",
             "libsync",
             "libz",
-            "libzstd",
         ],
         (default, default): [],
     }),
@@ -395,18 +393,18 @@ cc_library_static {
 
 cc_binary {
     name: "ir3_delay_test",
-    vendor: true,
     c_std: "c11",
     cpp_std: "c++17",
     enabled: false,
+    vendor: true,
     defaults: [
+        "ir3_delay_test_c_flags",
+        "ir3_delay_test_cpp_flags",
+        "ld_args_build_id",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
         "aosp_mesa3d_cpp_link_args",
         "aosp_mesa3d_cpp_project_args",
-        "ir3_delay_test_c_flags",
-        "ir3_delay_test_cpp_flags",
-        "ld_args_build_id",
     ],
     header_libs: select((arch(), os()), {
         ("arm64", "android"): [
@@ -462,7 +460,6 @@ cc_binary {
             "libnativewindow",
             "libsync",
             "libz",
-            "libzstd",
         ],
         (default, default): [],
     }),
@@ -470,18 +467,18 @@ cc_binary {
 
 cc_binary {
     name: "ir3_disasm",
-    vendor: true,
     c_std: "c11",
     cpp_std: "c++17",
     enabled: false,
+    vendor: true,
     defaults: [
+        "ir3_disasm_c_flags",
+        "ir3_disasm_cpp_flags",
+        "ld_args_build_id",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
         "aosp_mesa3d_cpp_link_args",
         "aosp_mesa3d_cpp_project_args",
-        "ir3_disasm_c_flags",
-        "ir3_disasm_cpp_flags",
-        "ld_args_build_id",
     ],
     header_libs: select((arch(), os()), {
         ("arm64", "android"): [
@@ -511,7 +508,6 @@ cc_binary {
     ],
     srcs: select((arch(), os()), {
         ("arm64", "android"): [
-            ":ir3-isa_impl",
             ":ir3_disasm_fg",
         ],
         (default, default): [],
@@ -541,7 +537,6 @@ cc_binary {
             "libnativewindow",
             "libsync",
             "libz",
-            "libzstd",
         ],
         (default, default): [],
     }),

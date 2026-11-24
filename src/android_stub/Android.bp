@@ -16,9 +16,9 @@ package {
 
 cc_library_shared {
     name: "hardware",
+    cpp_std: "c++17",
     vendor: true,
     host_supported: true,
-    cpp_std: "c++17",
     defaults: [
         "aosp_mesa3d_cpp_project_args",
     ],
@@ -50,9 +50,9 @@ cc_library_shared {
 
 cc_library_shared {
     name: "log",
+    cpp_std: "c++17",
     vendor: true,
     host_supported: true,
-    cpp_std: "c++17",
     defaults: [
         "aosp_mesa3d_cpp_project_args",
     ],
@@ -84,9 +84,9 @@ cc_library_shared {
 
 cc_library_shared {
     name: "nativewindow",
+    cpp_std: "c++17",
     vendor: true,
     host_supported: true,
-    cpp_std: "c++17",
     defaults: [
         "aosp_mesa3d_cpp_project_args",
     ],
@@ -118,9 +118,9 @@ cc_library_shared {
 
 cc_library_shared {
     name: "sync",
+    cpp_std: "c++17",
     vendor: true,
     host_supported: true,
-    cpp_std: "c++17",
     defaults: [
         "aosp_mesa3d_cpp_project_args",
     ],

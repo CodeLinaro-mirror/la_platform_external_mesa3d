@@ -177,20 +177,20 @@ cc_defaults {
 
 cc_library_static {
     name: "vtn",
-    vendor: true,
     c_std: "c11",
     cpp_std: "c++17",
+    vendor: true,
     host_supported: true,
     defaults: [
+        "vtn_c_flags",
+        "vtn_cpp_flags",
         "_trial_msvc",
         "_trial_soong_c",
+        "no_override_init_args",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
         "aosp_mesa3d_cpp_link_args",
         "aosp_mesa3d_cpp_project_args",
-        "no_override_init_args",
-        "vtn_c_flags",
-        "vtn_cpp_flags",
     ],
     header_libs: [
         "inc_compiler",
@@ -259,8 +259,6 @@ cc_library_static {
     }),
     shared_libs: [
         "libdrm",
-        "libz",
-        "libzstd",
     ] + select(os(), {
         "android": [
             "libcutils",
@@ -268,27 +266,39 @@ cc_library_static {
             "liblog",
             "libnativewindow",
             "libsync",
+            "libz",
         ],
         default: [],
+    }) + select((arch(), os()), {
+        ("x86_64", "linux_glibc"): [
+            "libzstd",
+        ],
+        ("x86_64", "linux_musl"): [
+            "libzstd",
+        ],
+        ("arm64", "linux_musl"): [
+            "libzstd",
+        ],
+        (default, default): [],
     }),
 }
 
 cc_binary {
     name: "spirv2nir",
-    vendor: true,
     c_std: "c11",
     cpp_std: "c++17",
     enabled: false,
+    vendor: true,
     host_supported: true,
     defaults: [
+        "spirv2nir_c_flags",
+        "spirv2nir_cpp_flags",
         "_trial_msvc",
+        "no_override_init_args",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
         "aosp_mesa3d_cpp_link_args",
         "aosp_mesa3d_cpp_project_args",
-        "no_override_init_args",
-        "spirv2nir_c_flags",
-        "spirv2nir_cpp_flags",
     ],
     header_libs: [
         "inc_compiler",
@@ -344,8 +354,6 @@ cc_binary {
     }),
     shared_libs: [
         "libdrm",
-        "libz",
-        "libzstd",
     ] + select(os(), {
         "android": [
             "libcutils",
@@ -353,7 +361,19 @@ cc_binary {
             "liblog",
             "libnativewindow",
             "libsync",
+            "libz",
         ],
         default: [],
+    }) + select((arch(), os()), {
+        ("x86_64", "linux_glibc"): [
+            "libzstd",
+        ],
+        ("x86_64", "linux_musl"): [
+            "libzstd",
+        ],
+        ("arm64", "linux_musl"): [
+            "libzstd",
+        ],
+        (default, default): [],
     }),
 }

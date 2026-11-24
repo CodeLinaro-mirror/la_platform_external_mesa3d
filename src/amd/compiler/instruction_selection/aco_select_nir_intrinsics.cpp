@@ -1546,12 +1546,13 @@ visit_load_constant(isel_context* ctx, nir_intrinsic_instr* instr)
 
    Builder bld(ctx->program, ctx->block);
 
-   uint32_t desc[4];
-   ac_build_raw_buffer_descriptor(ctx->options->gfx_level,
-                                  ctx->program->dev.has_desc_resource_level, 0, 0, desc);
-
    unsigned base = nir_intrinsic_base(instr);
    unsigned range = nir_intrinsic_range(instr);
+   uint64_t num_records = MIN2(base + range, ctx->shader->constant_data_size);
+
+   uint32_t desc[4];
+   ac_build_raw_buffer_descriptor(ctx->options->gfx_level,
+                                  ctx->program->dev.has_desc_resource_level, 0, num_records, desc);
 
    Temp offset = get_ssa_temp(ctx, instr->src[0].ssa);
    if (base && offset.type() == RegType::sgpr)
@@ -1560,11 +1561,23 @@ visit_load_constant(isel_context* ctx, nir_intrinsic_instr* instr)
    else if (base && offset.type() == RegType::vgpr)
       offset = bld.vadd32(bld.def(v1), Operand::c32(base), offset);
 
-   Temp rsrc = bld.pseudo(aco_opcode::p_create_vector, bld.def(s4),
-                          bld.pseudo(aco_opcode::p_constaddr, bld.def(s2), bld.def(s1, scc),
-                                     Operand::c32(ctx->constant_data_offset)),
-                          Operand::c32(MIN2(base + range, ctx->shader->constant_data_size)),
-                          Operand::c32(desc[3]));
+   Temp rsrc;
+   Temp addr = bld.pseudo(aco_opcode::p_constaddr, bld.def(s2), bld.def(s1, scc),
+                          Operand::c32(ctx->constant_data_offset));
+   if (ctx->options->gfx_level >= GFX13) {
+      emit_split_vector(ctx, addr, 2);
+      Temp addr_lo = emit_extract_vector(ctx, addr, 0, s1);
+      Temp addr_hi = emit_extract_vector(ctx, addr, 1, s1);
+
+      Temp dword1 = bld.sop2(aco_opcode::s_pack_lh_b32_b16, bld.def(s1), addr_hi,
+                             Operand::c32(desc[1]));
+
+      rsrc = bld.pseudo(aco_opcode::p_create_vector, bld.def(s4), addr_lo, dword1,
+                        Operand::c32(desc[2]), Operand::c32(desc[3]));
+   } else {
+      rsrc = bld.pseudo(aco_opcode::p_create_vector, bld.def(s4), addr, Operand::c32(num_records),
+                        Operand::c32(desc[3]));
+   }
    unsigned size = instr->def.bit_size / 8;
    load_buffer(ctx, instr->num_components, size, dst, rsrc, offset, nir_intrinsic_align_mul(instr),
                nir_intrinsic_align_offset(instr), nir_intrinsic_access(instr) | ACCESS_CAN_REORDER);
@@ -1970,6 +1983,18 @@ visit_image_store(isel_context* ctx, nir_intrinsic_instr* instr)
    if (dim == GLSL_SAMPLER_DIM_BUF) {
       Temp rsrc = bld.as_uniform(get_ssa_temp(ctx, instr->src[0].ssa));
       Temp vindex = emit_extract_vector(ctx, get_ssa_temp(ctx, instr->src[1].ssa), 0, v1);
+
+      /* GFX13: buffer desc are 5 DWORDs; extract dword 4 (format) as soffset. */
+      Operand soffset = Operand::c32(0);
+      if (ctx->program->gfx_level >= GFX13) {
+         soffset = Operand(emit_extract_vector(ctx, rsrc, 4, s1));
+         rsrc = bld.pseudo(aco_opcode::p_create_vector, bld.def(s4),
+                           emit_extract_vector(ctx, rsrc, 0, s1),
+                           emit_extract_vector(ctx, rsrc, 1, s1),
+                           emit_extract_vector(ctx, rsrc, 2, s1),
+                           emit_extract_vector(ctx, rsrc, 3, s1));
+      }
+
       aco_opcode opcode;
       if (!d16) {
          switch (dmask) {
@@ -1991,7 +2016,7 @@ visit_image_store(isel_context* ctx, nir_intrinsic_instr* instr)
       aco_ptr<Instruction> store{create_instruction(opcode, Format::MUBUF, 6, 0)};
       store->operands[0] = Operand(rsrc);
       store->operands[1] = Operand(vindex);
-      store->operands[2] = Operand::c32(0);
+      store->operands[2] = soffset;
       store->operands[3] = Operand(data);
       store->mubuf().idxen = true;
       store->mubuf().cache = cache;
@@ -2139,6 +2164,18 @@ visit_image_atomic(isel_context* ctx, nir_intrinsic_instr* instr)
    if (dim == GLSL_SAMPLER_DIM_BUF) {
       Temp vindex = emit_extract_vector(ctx, get_ssa_temp(ctx, instr->src[1].ssa), 0, v1);
       Temp resource = bld.as_uniform(get_ssa_temp(ctx, instr->src[0].ssa));
+
+      /* On GFX13, buffer descriptors loaded for image_buffer are 8 dwords with the
+       * format dword at index 4. Buffer atomics use a regular 4-dword buffer descriptor.
+       */
+      if (ctx->program->gfx_level >= GFX13 && resource.size() > 4) {
+         resource = bld.pseudo(aco_opcode::p_create_vector, bld.def(s4),
+                               emit_extract_vector(ctx, resource, 0, s1),
+                               emit_extract_vector(ctx, resource, 1, s1),
+                               emit_extract_vector(ctx, resource, 2, s1),
+                               emit_extract_vector(ctx, resource, 3, s1));
+      }
+
       // assert(ctx->options->gfx_level < GFX9 && "GFX9 stride size workaround not yet
       // implemented.");
       aco_ptr<Instruction> mubuf{create_instruction(is_64bit ? buf_op64 : buf_op, Format::MUBUF, 6,
@@ -2766,7 +2803,8 @@ visit_load_buffer(isel_context* ctx, nir_intrinsic_instr* intrin)
    unsigned num_components = intrin->def.num_components;
 
    nir_variable_mode mem_mode = nir_intrinsic_memory_modes(intrin);
-   memory_sync_info sync(aco_storage_mode_from_nir_mem_mode(mem_mode));
+   memory_sync_info sync = get_memory_sync_info(
+      intrin, (storage_class)aco_storage_mode_from_nir_mem_mode(mem_mode), semantic_none);
 
    const unsigned align_mul = nir_intrinsic_align_mul(intrin);
    const unsigned align_offset = nir_intrinsic_align_offset(intrin);
@@ -2857,8 +2895,9 @@ visit_store_buffer(isel_context* ctx, nir_intrinsic_instr* intrin)
    /* GS outputs are only written once. */
    const bool written_once =
       mem_mode == nir_var_shader_out && ctx->shader->info.stage == MESA_SHADER_GEOMETRY;
-   memory_sync_info sync(aco_storage_mode_from_nir_mem_mode(mem_mode),
-                         written_once ? semantic_can_reorder : semantic_none);
+   memory_sync_info sync =
+      get_memory_sync_info(intrin, (storage_class)aco_storage_mode_from_nir_mem_mode(mem_mode),
+                           written_once ? semantic_can_reorder : semantic_none);
 
    unsigned write_count = 0;
    Temp write_datas[32];

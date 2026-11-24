@@ -161,8 +161,7 @@ genrule {
         "src/freedreno/vulkan/tu_entrypoints.h) --out-c " +
         "$(genDir)/src/freedreno/vulkan/tu_entrypoints.cc --prefix tu --include " +
         "adreno_common.xml.h --tmpl-prefix tu --tmpl-param 'chip CHIP' " +
-        "--tmpl-variants '<A6XX>' '<A7XX>' '<A8XX>' --beta false " +
-        "--device-prefix tu_rmv",
+        "--tmpl-variants '<A6XX>' '<A7XX>' '<A8XX>' --device-prefix tu_rmv",
 }
 
 genrule {
@@ -180,8 +179,8 @@ genrule {
         "--proto --weak --out-h $(genDir)/src/freedreno/vulkan/tu_entrypoints.h " +
         "--out-c $(location src/freedreno/vulkan/tu_entrypoints.cc) --prefix tu " +
         "--include adreno_common.xml.h --tmpl-prefix tu --tmpl-param 'chip " +
-        "CHIP' --tmpl-variants '<A6XX>' '<A7XX>' '<A8XX>' --beta false " +
-        "--device-prefix tu_rmv",
+        "CHIP' --tmpl-variants '<A6XX>' '<A7XX>' '<A8XX>' --device-prefix " +
+        "tu_rmv",
 }
 
 genrule {
@@ -281,17 +280,15 @@ cc_defaults {
 
 cc_library_shared {
     name: "vulkan.freedreno",
-    vendor: true,
     c_std: "c11",
     cpp_std: "c++17",
+    vendor: true,
     defaults: [
+        "vulkan_freedreno_c_flags",
+        "vulkan_freedreno_cpp_flags",
         "_trial_c",
         "_trial_soong_c",
         "_trial_soong_cpp",
-        "aosp_mesa3d_c_link_args",
-        "aosp_mesa3d_c_project_args",
-        "aosp_mesa3d_cpp_link_args",
-        "aosp_mesa3d_cpp_project_args",
         "computerator_cpp_args",
         "ld_args_bsymbolic",
         "ld_args_build_id",
@@ -299,9 +296,11 @@ cc_library_shared {
         "no_override_init_args",
         "tu_cpp_args",
         "tu_flags",
-        "vulkan_freedreno_c_flags",
-        "vulkan_freedreno_cpp_flags",
         "vulkan_wsi_list",
+        "aosp_mesa3d_c_link_args",
+        "aosp_mesa3d_c_project_args",
+        "aosp_mesa3d_cpp_link_args",
+        "aosp_mesa3d_cpp_project_args",
     ],
     header_libs: select((arch(), os()), {
         ("arm64", "android"): [
@@ -458,7 +457,6 @@ cc_library_shared {
             "libsync",
             "libui",
             "libz",
-            "libzstd",
         ],
         (default, default): [],
     }),

@@ -36,6 +36,8 @@
 #include "common/intel_tiled_render.h"
 #include "compiler/intel_prim.h"
 
+#include "vk_standard_sample_locations.h"
+
 #include "genX_mi_builder.h"
 
 #define anv_gfx_pack(field, cmd, name)                               \
@@ -1338,6 +1340,25 @@ update_topology(struct anv_gfx_dynamic_state *hw_state,
    SET(VF_TOPOLOGY, vft.PrimitiveTopologyType, topology);
 }
 
+ALWAYS_INLINE static void
+update_sample_pattern(struct anv_gfx_dynamic_state *hw_state,
+                      const struct vk_dynamic_graphics_state *dyn)
+{
+   /* We assume any change if we're already using non standard sample pattern
+    * needs reprogramming. This triggers a reprogramming when switching back
+    * to standard patterns.
+    */
+   if (GET(non_standard_sample_pattern))
+      BITSET_SET(hw_state->pack_dirty, ANV_GFX_STATE_SAMPLE_PATTERN);
+
+   SET(SAMPLE_PATTERN,
+       non_standard_sample_pattern,
+       (dyn->ms.sample_locations_enable &&
+        memcmp(vk_standard_sample_locations_state(dyn->ms.rasterization_samples),
+               dyn->ms.sample_locations,
+               sizeof(struct vk_sample_locations_state)) != 0));
+}
+
 #if GFX_VER >= 11
 ALWAYS_INLINE static void
 update_cps(struct anv_gfx_dynamic_state *hw_state,
@@ -2368,22 +2389,7 @@ update_fs_color_map(struct anv_gfx_dynamic_state *hw_state,
    if (fs_prog_data == NULL || !fs_prog_data->uses_fs_color_map)
       return;
 
-    /* The surface states are layed out this way :
-     *   - null surface
-     *   - color attachment 0
-     *   - color attachment 1
-     *   - ...
-     *
-     * Hence we leave 0 if MESA_VK_ATTACHMENT_UNUSED and otherwise add 1 to
-     * the index.
-     */
-   uint32_t map = 0;
-   for (uint32_t i = 0; i < MAX_RTS; i++) {
-      if (dyn->cal.color_map[i] != MESA_VK_ATTACHMENT_UNUSED)
-         map |= (1 + i) << (dyn->cal.color_map[i] * 4);
-   }
-
-   SET(FS_COLOR_MAP, fs_color_map, map);
+   SET(FS_COLOR_MAP, fs_color_map, anv_get_fs_color_map(&dyn->cal, gfx->color_att_count));
 }
 #endif
 
@@ -2427,7 +2433,7 @@ cmd_buffer_flush_gfx_runtime_state(struct anv_gfx_dynamic_state *hw_state,
                         ANV_CMD_DIRTY_RENDER_TARGETS))
          update_fs_color_offset(hw_state, gfx);
 
-      if ((gfx->dirty & ANV_CMD_DIRTY_PS) ||
+      if ((gfx->dirty & (ANV_CMD_DIRTY_PS | ANV_CMD_DIRTY_RENDER_TARGETS)) ||
           BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP))
          update_fs_color_map(hw_state, dyn, gfx);
    }
@@ -2600,7 +2606,7 @@ cmd_buffer_flush_gfx_runtime_state(struct anv_gfx_dynamic_state *hw_state,
    if (device->vk.enabled_extensions.EXT_sample_locations &&
        (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS) ||
         BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS_ENABLE)))
-      BITSET_SET(hw_state->pack_dirty, ANV_GFX_STATE_SAMPLE_PATTERN);
+      update_sample_pattern(hw_state, dyn);
 
    if ((gfx->dirty & ANV_CMD_DIRTY_PS) ||
        (gfx->dirty & ANV_CMD_DIRTY_RENDER_TARGETS) ||
@@ -3591,6 +3597,13 @@ cmd_buffer_repack_gfx_state(struct anv_gfx_dynamic_state *hw_state,
          SET(tbimr, tbimr, HorizontalTileCount);
          SET(tbimr, tbimr, TBIMRBatchSize);
          SET(tbimr, tbimr, TileBoxCheck);
+#if GFX_VERx10 >= 350
+         /* Bspec 56050 (r66625) HSD 14020415808*/
+         tbimr.PolyTriggerWidth =
+            pdevice->drirc.perf.tbimr_poly_trigger_width;
+         tbimr.PolyTriggerHeight =
+            pdevice->drirc.perf.tbimr_poly_trigger_height;
+#endif
       }
    }
 #endif

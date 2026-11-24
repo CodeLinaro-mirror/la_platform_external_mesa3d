@@ -51,6 +51,16 @@ lower_algebraic = [
     (('i2f32', ('extract_u16', 'a@32', 0)), ('u2f32', ('u2u16', a))),
 ]
 
+# HW masks non-64-bit shift counts with 31.  NIR assumes mask is bit_size-1.
+for sz in [8, 16, 32, 64]:
+    shift = ('u2u16', b)
+    shift = ('iand', shift, sz - 1) if sz < 32 else shift
+    lower_algebraic.extend([
+        (('ishl', f'a@{sz}', b), ('ishl_intel', a, shift)),
+        (('ishr', f'a@{sz}', b), ('ishr_intel', a, shift)),
+        (('ushr', f'a@{sz}', b), ('ushr_intel', a, shift)),
+    ])
+
 for s in range(1, 31):
     mask = 0xffffffff << s
     lower_algebraic.extend([
@@ -61,27 +71,36 @@ for s in range(1, 31):
 lower_algebraic.extend([
     # Late multiplication handling
     (('iadd', ('imul_32x16(is_only_used_by_iadd)', a, b), c),
-     ('imad_32x16_intel', a, b, c)),
+     ('imad_32x16_intel', a, ('u2u16', b), c)),
+
+    # Fuse multiply-subtract. We put the ineg on the 32-bit source, not the
+    # 16-bit source, to correctly handle b = INT16_MIN.
+    (('iadd', ('ineg(is_only_used_by_iadd)', ('imul_32x16(is_used_once)', a, b)), c),
+     ('imad_32x16_intel', ('ineg', a), ('u2u16', b), c)),
 
     (('iadd', ('umul_32x16(is_only_used_by_iadd)', a, b), c),
-     ('umad_32x16_intel', a, b, c)),
+     ('umad_32x16_intel', a, ('u2u16', b), c)),
 
     (('iadd', ('imul(is_used_once)', 'a@32', '#b'), c),
-     ('umad_32x16_intel', a, ('iand', b, 0xffff),
-      ('umad_32x16_intel', ('iand', b, 0xffff0000), a, c))),
+     ('umad_32x16_intel', a, ('u2u16', b),
+      ('umad_32x16_intel', ('iand', b, 0xffff0000), ('u2u16', a), c))),
 
     (('imul', 'a@32', '#b'),
-     ('umad_32x16_intel', a, ('iand', b, 0xffff),
-      ('umul_32x16', ('iand', b, 0xffff0000), a))),
+     ('umad_32x16_intel', a, ('u2u16', b),
+      ('umad_32x16_intel', ('iand', b, 0xffff0000), ('u2u16', a), 0))),
 
     # Xe2 has MACL which is more efficient for multiplication with no constants.
     # On older platforms without MACL, use the above rule as the lowering.
     (('imul', 'a@32', b),
-     ('umad_32x16_intel', a, b, ('umul_32x16', ('iand', b, 0xffff0000), a)),
+     ('umad_32x16_intel', a, ('u2u16', b),
+      ('umad_32x16_intel', ('iand', b, 0xffff0000), ('u2u16', a), 0)),
      'verx10 < 200'),
 
     (('pack_half_2x16_split', a, b),
      ('pack_32_2x16_split', ('f2f16', a), ('f2f16', b))),
+
+    (('imul_32x16', a, b), ('imad_32x16_intel', a, ('u2u16', b), 0)),
+    (('umul_32x16', a, b), ('umad_32x16_intel', a, ('u2u16', b), 0)),
 ])
 
 # Fuse iadd+ishl. Prefer imad over umad so we can fold more modifiers.
@@ -89,6 +108,9 @@ for i in range(2, 14):
     lower_algebraic.extend([
         (('iadd', ('ishl(is_only_used_by_iadd)', 'b@32', i), c),
          ('imad_32x16_intel', b, 1 << i, c)),
+
+        (('iadd', ('ineg(is_only_used_by_iadd)', ('ishl(is_used_once)', 'b@32', i)), c),
+         ('imad_32x16_intel', ('ineg', b), 1 << i, c)),
     ])
 
 lower_algebraic.extend([

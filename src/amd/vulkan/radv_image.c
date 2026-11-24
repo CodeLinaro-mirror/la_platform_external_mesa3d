@@ -483,9 +483,12 @@ radv_patch_image_dimensions(struct radv_device *device, struct radv_image *image
    if (create_info->bo_metadata && radv_is_valid_opaque_metadata(device, create_info->bo_metadata)) {
       const struct radeon_bo_metadata *md = create_info->bo_metadata;
 
-      if (pdev->info.gfx_level >= GFX10) {
+      if (pdev->info.gfx_level >= GFX13) {
+         width = G_00A008_WIDTH(md->metadata[4]) + 1;
+         height = G_00A008_HEIGHT_GFX13(md->metadata[4]) + 1;
+      } else if (pdev->info.gfx_level >= GFX10) {
          width = G_00A004_WIDTH_LO(md->metadata[3]) + (G_00A008_WIDTH_HI(md->metadata[4]) << 2) + 1;
-         height = G_00A008_HEIGHT(md->metadata[4]) + 1;
+         height = G_00A008_HEIGHT_GFX10(md->metadata[4]) + 1;
       } else {
          width = G_008F18_WIDTH(md->metadata[4]) + 1;
          height = G_008F18_HEIGHT(md->metadata[4]) + 1;
@@ -1240,15 +1243,17 @@ radv_image_create_layout(struct radv_device *device, struct radv_image_create_in
       if (plane == 0) {
          if (!radv_use_dcc_for_image_late(device, image))
             ac_surface_zero_dcc_fields(&image->planes[0].surface);
-      }
 
-      if (pdev->info.gfx_level >= GFX12) {
-         const enum pipe_format format = radv_format_to_pipe_format(image->vk.format);
+         if (pdev->info.gfx_level >= GFX12) {
+            const enum pipe_format format = radv_format_to_pipe_format(radv_image_get_plane_format(pdev, image, 0));
 
-         /* Set DCC tilings for both color and depth/stencil. */
-         image->planes[plane].surface.u.gfx9.dcc_number_type = ac_get_cb_number_type(format);
-         image->planes[plane].surface.u.gfx9.dcc_data_format = ac_get_cb_format(pdev->info.gfx_level, format);
-         image->planes[plane].surface.u.gfx9.dcc_write_compress_disable = false;
+            /* Set DCC tilings for both color and depth/stencil. Only the first plane is used with
+             * BO metadata.
+             */
+            image->planes[0].surface.u.gfx9.dcc_number_type = ac_get_cb_number_type(format);
+            image->planes[0].surface.u.gfx9.dcc_data_format = ac_get_cb_format(pdev->info.gfx_level, format);
+            image->planes[0].surface.u.gfx9.dcc_write_compress_disable = false;
+         }
       }
 
       if (create_info.bo_metadata && !mod_info &&

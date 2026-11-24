@@ -36,23 +36,23 @@ cc_defaults {
 
 cc_library_static {
     name: "platform_virtgpu_kumquat",
-    vendor: true,
     c_std: "c11",
     cpp_std: "c++17",
+    vendor: true,
     host_supported: true,
     defaults: [
+        "platform_virtgpu_kumquat_c_flags",
+        "platform_virtgpu_kumquat_cpp_flags",
         "_trial_c",
         "_trial_msvc",
         "_trial_soong_c",
         "_trial_soong_cpp",
+        "gfxstream_guest_args",
+        "vulkan_wsi_list",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
         "aosp_mesa3d_cpp_link_args",
         "aosp_mesa3d_cpp_project_args",
-        "gfxstream_guest_args",
-        "platform_virtgpu_kumquat_c_flags",
-        "platform_virtgpu_kumquat_cpp_flags",
-        "vulkan_wsi_list",
     ],
     header_libs: [
         "inc_gfxstream_vulkan_mapper",
@@ -110,8 +110,6 @@ cc_library_static {
     }),
     shared_libs: [
         "libdrm",
-        "libz",
-        "libzstd",
     ] + select(os(), {
         "android": [
             "libcutils",
@@ -119,7 +117,19 @@ cc_library_static {
             "liblog",
             "libnativewindow",
             "libsync",
+            "libz",
         ],
         default: [],
+    }) + select((arch(), os()), {
+        ("x86_64", "linux_glibc"): [
+            "libzstd",
+        ],
+        ("x86_64", "linux_musl"): [
+            "libzstd",
+        ],
+        ("arm64", "linux_musl"): [
+            "libzstd",
+        ],
+        (default, default): [],
     }),
 }

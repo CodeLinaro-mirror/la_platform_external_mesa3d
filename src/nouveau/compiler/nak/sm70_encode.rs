@@ -3,8 +3,8 @@
 
 use crate::ir::*;
 use crate::legalize::{
-    src_is_reg, src_is_upred_reg, swap_srcs_if_both_reg, swap_srcs_if_not_reg,
-    LegalizeBuildHelpers, LegalizeBuilder,
+    LegalizeBuildHelpers, LegalizeBuilder, src_is_reg, src_is_upred_reg,
+    swap_srcs_if_both_reg, swap_srcs_if_not_reg,
 };
 use crate::sm70::ShaderModel70;
 
@@ -47,11 +47,7 @@ impl SM70Encoder<'_> {
     ///
     /// This may be different from the actual maximum supported by hardware.
     fn ugpr_max(&self) -> u32 {
-        if self.sm >= 100 {
-            255
-        } else {
-            63
-        }
+        if self.sm >= 100 { 255 } else { 63 }
     }
 
     fn zero_reg(&self, file: RegFile) -> RegRef {
@@ -931,6 +927,9 @@ impl SM70Op for OpFMnMx {
     }
 
     fn encode(&self, e: &mut SM70Encoder<'_>) {
+        assert!(e.sm >= 80 || !self.nan);
+        assert!(e.sm >= 86 || !self.xorsign);
+
         if self.is_uniform() {
             assert!(e.sm >= 120);
             e.encode_ualu(
@@ -952,11 +951,12 @@ impl SM70Op for OpFMnMx {
             e.set_pred_src(87..90, 90, &self.min);
         }
 
-        e.set_bit(80, self.ftz);
-
         // .IS_A (SM90+): Dst predicate will be set if the first source is picked.
         e.set_bit(65, false);
         // e.set_pred_dst(66..69, &Dst::None); // dst0
+        e.set_bit(80, self.ftz);
+        e.set_bit(81, self.nan);
+        e.set_bit(82, self.xorsign);
     }
 }
 
@@ -1495,6 +1495,7 @@ impl SM70Op for OpHMnMx2 {
 
     fn encode(&self, e: &mut SM70Encoder<'_>) {
         assert!(e.sm >= 80);
+        assert!(e.sm >= 86 || !self.xorsign);
 
         e.encode_fp16v2_alu(
             0x040,
@@ -1507,8 +1508,8 @@ impl SM70Op for OpHMnMx2 {
         // This differentiate between integer and fp16 output
         e.set_bit(78, false); // .F32 (SM86)
         e.set_bit(80, self.ftz);
-        e.set_bit(81, false); // .NAN
-        e.set_bit(82, false); // .XORSIGN
+        e.set_bit(81, self.nan);
+        e.set_bit(82, self.xorsign);
         e.set_bit(85, false); // .BF16_V2
 
         e.set_pred_src(87..90, 90, &self.min);

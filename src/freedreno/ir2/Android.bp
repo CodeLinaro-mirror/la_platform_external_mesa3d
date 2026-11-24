@@ -27,13 +27,13 @@ cc_defaults {
 
 cc_library_static {
     name: "freedreno_ir2",
-    vendor: true,
     c_std: "c11",
+    vendor: true,
     defaults: [
-        "aosp_mesa3d_c_link_args",
-        "aosp_mesa3d_c_project_args",
         "freedreno_ir2_c_flags",
         "no_override_init_args",
+        "aosp_mesa3d_c_link_args",
+        "aosp_mesa3d_c_project_args",
     ],
     header_libs: select((arch(), os()), {
         ("arm64", "android"): [
