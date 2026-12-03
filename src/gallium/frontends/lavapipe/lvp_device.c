@@ -163,6 +163,9 @@ static const struct vk_device_extension_table lvp_device_extensions_supported = 
 #ifdef PIPE_MEMORY_FD
    .KHR_external_memory_fd                = true,
 #endif
+#if defined(PIPE_MEMORY_WIN32) && defined(VK_USE_PLATFORM_WIN32_KHR)
+   .KHR_external_memory_win32             = true,
+#endif
    .KHR_external_semaphore                = true,
 #ifdef HAVE_LIBDRM
    .KHR_external_semaphore_fd             = true,
@@ -348,6 +351,9 @@ assert_memhandle_type(VkExternalMemoryHandleTypeFlags types)
    unsigned valid[] = {
       VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
       VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+#if defined(PIPE_MEMORY_WIN32) && defined(VK_USE_PLATFORM_WIN32_KHR)
+      VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+#endif
    };
    for (unsigned i = 0; i < ARRAY_SIZE(valid); i++) {
       if (types & valid[i])
@@ -358,7 +364,7 @@ assert_memhandle_type(VkExternalMemoryHandleTypeFlags types)
    return types == 0;
 }
 
-static enum lvp_device_memory_type
+UNUSED static enum lvp_device_memory_type
 lvp_device_memory_type_for_handle_types(const struct lvp_physical_device *pdevice,
                                         VkExternalMemoryHandleTypeFlags types)
 {
@@ -389,6 +395,13 @@ lvp_device_memory_type_for_handle_types(const struct lvp_physical_device *pdevic
 
       assert(types == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT);
       return LVP_DEVICE_MEMORY_TYPE_OPAQUE_FD;
+   }
+#endif
+
+#if defined(PIPE_MEMORY_WIN32) && defined(VK_USE_PLATFORM_WIN32_KHR)
+   if (types & VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT) {
+      assert(types == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT);
+      return LVP_DEVICE_MEMORY_TYPE_OPAQUE_WIN32;
    }
 #endif
 
@@ -2214,6 +2227,10 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_AllocateMemory(
    VK_FROM_HANDLE(lvp_device, device, _device);
    struct lvp_device_memory *mem;
    ASSERTED const VkImportMemoryFdInfoKHR *import_info = NULL;
+#if defined(PIPE_MEMORY_WIN32) && defined(VK_USE_PLATFORM_WIN32_KHR)
+   const VkImportMemoryWin32HandleInfoKHR *import_win32_info = NULL;
+   const VkExportMemoryWin32HandleInfoKHR *export_win32_info = NULL;
+#endif
    const VkMemoryAllocateFlagsInfo *mem_flags = NULL;
    VkResult error = VK_ERROR_OUT_OF_DEVICE_MEMORY;
    assert(pAllocateInfo->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
@@ -2225,6 +2242,16 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_AllocateMemory(
          import_info = (VkImportMemoryFdInfoKHR*)ext;
          assert_memhandle_type(import_info->handleType);
          break;
+#if defined(PIPE_MEMORY_WIN32) && defined(VK_USE_PLATFORM_WIN32_KHR)
+      case VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR:
+         import_win32_info = (const VkImportMemoryWin32HandleInfoKHR *)ext;
+         if (!assert_memhandle_type(import_win32_info->handleType))
+            return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+         break;
+      case VK_STRUCTURE_TYPE_EXPORT_MEMORY_WIN32_HANDLE_INFO_KHR:
+         export_win32_info = (const VkExportMemoryWin32HandleInfoKHR *)ext;
+         break;
+#endif
       case VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT: {
          VkMemoryPriorityAllocateInfoEXT *prio = (VkMemoryPriorityAllocateInfoEXT*)ext;
          priority = get_mem_priority(prio->priority);
@@ -2252,6 +2279,9 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_AllocateMemory(
 
    mem->memory_type = LVP_DEVICE_MEMORY_TYPE_DEFAULT;
    mem->backed_fd = -1;
+#if defined(PIPE_MEMORY_WIN32) && defined(VK_USE_PLATFORM_WIN32_KHR)
+   mem->backed_handle = NULL;
+#endif
 
    if (mem->vk.host_ptr) {
       mem->mem_alloc = (struct llvmpipe_memory_allocation) {
@@ -2298,6 +2328,56 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_AllocateMemory(
       mem->pmem = device->pscreen->allocate_memory_fd(device->pscreen, pAllocateInfo->allocationSize, &mem->backed_fd, dmabuf);
       if (!mem->pmem || mem->backed_fd < 0) {
           goto fail;
+      }
+
+      mem->map = device->pscreen->map_memory(device->pscreen, mem->pmem);
+      mem->memory_type = memory_type;
+      /* XXX: this should be memset_s or memset_explicit but they are not supported */
+      if (mem_flags && mem_flags->flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT)
+         memset(mem->map, 0, pAllocateInfo->allocationSize);
+   }
+#elif defined(PIPE_MEMORY_WIN32) && defined(VK_USE_PLATFORM_WIN32_KHR)
+   else if (mem->vk.import_handle_type) {
+      assert(import_win32_info &&
+             import_win32_info->handleType == mem->vk.import_handle_type);
+      const enum lvp_device_memory_type memory_type =
+         lvp_device_memory_type_for_handle_types(lvp_device_physical(device), mem->vk.import_handle_type);
+      uint64_t size;
+      if (!device->pscreen->import_memory_win32(device->pscreen,
+                                                import_win32_info->handle,
+                                                import_win32_info->name,
+                                                &mem->pmem, &size,
+                                                mem->vk.export_handle_types ? &mem->backed_handle : NULL)) {
+         error = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+         goto fail;
+      }
+      if (size < pAllocateInfo->allocationSize) {
+         device->pscreen->free_memory_win32(device->pscreen, mem->pmem);
+         if (mem->backed_handle)
+            os_close_handle_win32(mem->backed_handle);
+         error = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+         goto fail;
+      }
+
+      mem->vk.size = size;
+      mem->map = device->pscreen->map_memory(device->pscreen, mem->pmem);
+      mem->memory_type = memory_type;
+   }
+   else if (mem->vk.export_handle_types) {
+      const enum lvp_device_memory_type memory_type =
+         lvp_device_memory_type_for_handle_types(lvp_device_physical(device), mem->vk.export_handle_types);
+      const void *attrs = export_win32_info ? export_win32_info->pAttributes : NULL;
+      const void *name = export_win32_info ? export_win32_info->name : NULL;
+      bool already_exists = false;
+      mem->pmem = device->pscreen->allocate_memory_win32(device->pscreen,
+                                                         pAllocateInfo->allocationSize,
+                                                         &mem->backed_handle,
+                                                         attrs, name,
+                                                         &already_exists);
+      if (!mem->pmem || !mem->backed_handle) {
+         if (already_exists)
+            error = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+         goto fail;
       }
 
       mem->map = device->pscreen->map_memory(device->pscreen, mem->pmem);
@@ -2356,6 +2436,13 @@ VKAPI_ATTR void VKAPI_CALL lvp_FreeMemory(
       device->pscreen->free_memory_fd(device->pscreen, mem->pmem);
       if(mem->backed_fd >= 0)
          close(mem->backed_fd);
+      break;
+#endif
+#if defined(PIPE_MEMORY_WIN32) && defined(VK_USE_PLATFORM_WIN32_KHR)
+   case LVP_DEVICE_MEMORY_TYPE_OPAQUE_WIN32:
+      device->pscreen->free_memory_win32(device->pscreen, mem->pmem);
+      if (mem->backed_handle)
+         os_close_handle_win32(mem->backed_handle);
       break;
 #endif
    case LVP_DEVICE_MEMORY_TYPE_USER_PTR:
@@ -2701,6 +2788,51 @@ lvp_GetMemoryFdPropertiesKHR(VkDevice _device,
    else {
       const struct lvp_physical_device *pdev = lvp_device_physical(device);
       return vk_error(pdev->vk.instance, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+   }
+   return VK_SUCCESS;
+}
+
+#endif
+
+#if defined(PIPE_MEMORY_WIN32) && defined(VK_USE_PLATFORM_WIN32_KHR)
+
+VKAPI_ATTR VkResult VKAPI_CALL
+lvp_GetMemoryWin32HandleKHR(VkDevice _device,
+                            const VkMemoryGetWin32HandleInfoKHR *pGetWin32HandleInfo,
+                            HANDLE *pHandle)
+{
+   VK_FROM_HANDLE(lvp_device, device, _device);
+   VK_FROM_HANDLE(lvp_device_memory, memory, pGetWin32HandleInfo->memory);
+
+   assert(pGetWin32HandleInfo->sType == VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR);
+
+   if (!assert_memhandle_type(pGetWin32HandleInfo->handleType) ||
+       !memory->backed_handle)
+      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+
+   *pHandle = os_dup_handle_win32(memory->backed_handle);
+   if (!*pHandle)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+lvp_GetMemoryWin32HandlePropertiesKHR(VkDevice _device,
+                                      VkExternalMemoryHandleTypeFlagBits handleType,
+                                      HANDLE handle,
+                                      VkMemoryWin32HandlePropertiesKHR *pMemoryWin32HandleProperties)
+{
+   VK_FROM_HANDLE(lvp_device, device, _device);
+
+   assert(pMemoryWin32HandleProperties->sType == VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR);
+
+   if (assert_memhandle_type(handleType) &&
+       handle && handle != INVALID_HANDLE_VALUE) {
+      /* There is only one memoryType so select this one */
+      pMemoryWin32HandleProperties->memoryTypeBits = 1;
+   } else {
+      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
    }
    return VK_SUCCESS;
 }

@@ -355,7 +355,7 @@ llvmpipe_init_screen_caps(struct pipe_screen *screen)
    caps->resource_from_user_memory = true;
    caps->image_store_formatted = true;
    caps->image_load_formatted = true;
-#ifdef PIPE_MEMORY_FD
+#if defined(PIPE_MEMORY_FD) || defined(PIPE_MEMORY_WIN32)
    caps->memobj = true;
 #endif
    caps->sampler_reduction_minmax = true;
@@ -476,6 +476,13 @@ llvmpipe_get_device_uuid(struct pipe_screen *pscreen, char *uuid)
 #if defined(__clang__)
 #pragma GCC diagnostic pop
 #endif /* __clang__ */
+}
+
+
+static uint32_t
+llvmpipe_get_device_node_mask(UNUSED struct pipe_screen *pscreen)
+{
+   return 0;
 }
 
 
@@ -1085,6 +1092,7 @@ llvmpipe_create_screen(struct sw_winsys *winsys)
 
    screen->base.get_driver_uuid = llvmpipe_get_driver_uuid;
    screen->base.get_device_uuid = llvmpipe_get_device_uuid;
+   screen->base.get_device_node_mask = llvmpipe_get_device_node_mask;
 
    screen->base.finalize_nir = llvmpipe_finalize_nir;
 
