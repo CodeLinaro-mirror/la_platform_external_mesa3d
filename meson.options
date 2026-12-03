@@ -217,7 +217,7 @@ option(
   'amd-options',
   type : 'array',
   value : ['use-llvm'],
-  choices : ['use-llvm', 'virtio'],
+  choices : ['use-llvm', 'virtio', 'rdp'],
   description : 'List of options that apply to radv and radeonsi',
 )
 
@@ -935,11 +935,4 @@ option(
   type : 'boolean',
   value : true,
   description : 'Build panfrost Rust components.'
-)
-
-option(
-  'panfrost-disassemble',
-  type : 'boolean',
-  value : true,
-  description : 'Build panfrost disassemblers. Explicitly setting this option to false will cause the panfrost stack to build without disassemblers. This should be left enabled for distro builds.'
 )

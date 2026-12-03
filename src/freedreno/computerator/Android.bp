@@ -54,18 +54,18 @@ cc_defaults {
 
 cc_binary {
     name: "computerator",
-    vendor: true,
     c_std: "c11",
     cpp_std: "c++17",
     enabled: false,
+    vendor: true,
     defaults: [
+        "computerator_c_flags",
+        "computerator_cpp_flags",
+        "computerator_cpp_args",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
         "aosp_mesa3d_cpp_link_args",
         "aosp_mesa3d_cpp_project_args",
-        "computerator_c_flags",
-        "computerator_cpp_args",
-        "computerator_cpp_flags",
     ],
     header_libs: select((arch(), os()), {
         ("arm64", "android"): [
@@ -156,7 +156,6 @@ cc_binary {
             "libnativewindow",
             "libsync",
             "libz",
-            "libzstd",
         ],
         (default, default): [],
     }),

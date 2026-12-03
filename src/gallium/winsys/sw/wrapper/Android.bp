@@ -38,17 +38,17 @@ cc_defaults {
 
 cc_library_static {
     name: "wsw",
-    vendor: true,
     c_std: "c11",
     cpp_std: "c++17",
+    vendor: true,
     host_supported: true,
     defaults: [
+        "wsw_c_flags",
+        "wsw_cpp_flags",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
         "aosp_mesa3d_cpp_link_args",
         "aosp_mesa3d_cpp_project_args",
-        "wsw_c_flags",
-        "wsw_cpp_flags",
     ],
     header_libs: [
         "inc_gallium",
@@ -93,8 +93,6 @@ cc_library_static {
     }),
     shared_libs: [
         "libdrm",
-        "libz",
-        "libzstd",
     ] + select(os(), {
         "android": [
             "libcutils",
@@ -102,7 +100,19 @@ cc_library_static {
             "liblog",
             "libnativewindow",
             "libsync",
+            "libz",
         ],
         default: [],
+    }) + select((arch(), os()), {
+        ("x86_64", "linux_glibc"): [
+            "libzstd",
+        ],
+        ("x86_64", "linux_musl"): [
+            "libzstd",
+        ],
+        ("arm64", "linux_musl"): [
+            "libzstd",
+        ],
+        (default, default): [],
     }),
 }

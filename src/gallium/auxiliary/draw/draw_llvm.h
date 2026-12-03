@@ -244,6 +244,7 @@ struct draw_tes_llvm_variant_key
    unsigned primid_output:7;
    unsigned primid_needed:1;
    unsigned clamp_vertex_color:1;
+   unsigned prim_mode:8;
    struct lp_sampler_static_state samplers[1];
    /* Followed by variable number of images.*/
 };

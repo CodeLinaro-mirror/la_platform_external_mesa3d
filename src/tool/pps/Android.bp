@@ -40,16 +40,16 @@ cc_defaults {
 
 cc_library_static {
     name: "pps",
-    vendor: true,
     c_std: "c11",
     cpp_std: "c++17",
+    vendor: true,
     defaults: [
+        "pps_c_flags",
+        "pps_cpp_flags",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
         "aosp_mesa3d_cpp_link_args",
         "aosp_mesa3d_cpp_project_args",
-        "pps_c_flags",
-        "pps_cpp_flags",
     ],
     header_libs: select((os(), soong_config_variable("aosp_mesa3d", "perfetto")), {
         ("android", "true"): [
@@ -104,7 +104,6 @@ cc_library_static {
             "libnativewindow",
             "libsync",
             "libz",
-            "libzstd",
         ],
         (default, default): [],
     }),
@@ -112,9 +111,9 @@ cc_library_static {
 
 cc_library_shared {
     name: "gpudataproducer",
-    vendor: true,
     c_std: "c11",
     cpp_std: "c++17",
+    vendor: true,
     defaults: [
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
@@ -166,7 +165,6 @@ cc_library_shared {
             "libnativewindow",
             "libsync",
             "libz",
-            "libzstd",
         ],
         (default, default): [],
     }),
@@ -179,10 +177,10 @@ cc_library_shared {
 
 cc_binary {
     name: "pps-producer",
-    vendor: true,
     c_std: "c11",
     cpp_std: "c++17",
     enabled: false,
+    vendor: true,
     defaults: [
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
@@ -234,7 +232,6 @@ cc_binary {
             "libnativewindow",
             "libsync",
             "libz",
-            "libzstd",
         ],
         (default, default): [],
     }),

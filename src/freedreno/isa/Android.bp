@@ -163,16 +163,16 @@ cc_defaults {
 
 cc_library_static {
     name: "ir3decode",
-    vendor: true,
     c_std: "c11",
     cpp_std: "c++17",
+    vendor: true,
     defaults: [
+        "ir3decode_c_flags",
+        "ir3decode_cpp_flags",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
         "aosp_mesa3d_cpp_link_args",
         "aosp_mesa3d_cpp_project_args",
-        "ir3decode_c_flags",
-        "ir3decode_cpp_flags",
     ],
     header_libs: select((arch(), os()), {
         ("arm64", "android"): [
@@ -215,7 +215,6 @@ cc_library_static {
             "libnativewindow",
             "libsync",
             "libz",
-            "libzstd",
         ],
         (default, default): [],
     }),
@@ -223,16 +222,16 @@ cc_library_static {
 
 cc_library_static {
     name: "ir3encode",
-    vendor: true,
     c_std: "c11",
     cpp_std: "c++17",
+    vendor: true,
     defaults: [
+        "ir3encode_c_flags",
+        "ir3encode_cpp_flags",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
         "aosp_mesa3d_cpp_link_args",
         "aosp_mesa3d_cpp_project_args",
-        "ir3encode_c_flags",
-        "ir3encode_cpp_flags",
     ],
     header_libs: select((arch(), os()), {
         ("arm64", "android"): [
@@ -284,7 +283,6 @@ cc_library_static {
             "libnativewindow",
             "libsync",
             "libz",
-            "libzstd",
         ],
         (default, default): [],
     }),
@@ -292,10 +290,10 @@ cc_library_static {
 
 cc_binary {
     name: "ir3-disasm",
-    vendor: true,
     c_std: "c11",
     cpp_std: "c++17",
     enabled: false,
+    vendor: true,
     defaults: [
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
@@ -317,7 +315,6 @@ cc_binary {
     ],
     srcs: select((arch(), os()), {
         ("arm64", "android"): [
-            ":ir3-isa_impl",
             "ir3-disasm.c",
         ],
         (default, default): [],
@@ -343,7 +340,6 @@ cc_binary {
             "libnativewindow",
             "libsync",
             "libz",
-            "libzstd",
         ],
         (default, default): [],
     }),

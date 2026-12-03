@@ -16,21 +16,21 @@ package {
 
 cc_library_static {
     name: "goldfish_address_space",
-    vendor: true,
     c_std: "c11",
     cpp_std: "c++17",
+    vendor: true,
     host_supported: true,
     defaults: [
         "_trial_c",
         "_trial_msvc",
         "_trial_soong_c",
         "_trial_soong_cpp",
+        "gfxstream_guest_args",
+        "vulkan_wsi_list",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
         "aosp_mesa3d_cpp_link_args",
         "aosp_mesa3d_cpp_project_args",
-        "gfxstream_guest_args",
-        "vulkan_wsi_list",
     ],
     header_libs: [
         "inc_aemu",
