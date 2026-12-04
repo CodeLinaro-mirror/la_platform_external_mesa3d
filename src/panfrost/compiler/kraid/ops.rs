@@ -25,9 +25,10 @@
 use crate::data_type::{NumericType, PartialDataType};
 use crate::foldable::{FoldDataView, Foldable, PerCompFoldable};
 use crate::ir::*;
-use compiler::enum_as_u8::EnumAsU8;
 use compiler::float16::F16;
-use kraid_proc_macros::{EnumAsU8, FromVariants, Opcode, variants};
+use kraid_proc_macros::{FromVariants, Opcode, variants};
+use mesa_util::enum_as_u8::EnumAsU8;
+use mesa_util_proc::EnumAsU8;
 use std::cmp::Ordering;
 use std::fmt;
 use std::num::FpCategory;
@@ -5403,6 +5404,36 @@ impl Op {
             Op::StTile(_) => true,
             Op::Store(op) => op.access != MemAccess::Force,
             Op::StCvt(op) => op.access != MemAccess::Force,
+            _ => false,
+        }
+    }
+
+    pub fn needs_discarded_threads(&self) -> bool {
+        let lod_computed = |m: TexLodMode| {
+            // TODO: implement forced delta
+            let is_forced_delta = m == TexLodMode::ComputedForceDelta
+                || m == TexLodMode::ComputedBiasForceDelta;
+            debug_assert!(!is_forced_delta);
+            matches!(m, TexLodMode::Computed | TexLodMode::ComputedBias)
+        };
+
+        match self {
+            // Texture ops have a .skip modifier which tells them to return
+            // zero in helper lanes as an optimization
+            Op::TexDual(op) => lod_computed(op.lod_mode),
+            Op::TexGradient(op) => {
+                op.coord_mode != TexGradientCoordMode::Derivative
+            }
+            Op::TexSingle(op) => lod_computed(op.lod_mode),
+            Op::VarTexBufDual(op) => lod_computed(op.lod_mode),
+            Op::VarTexBufGradient(_) => true,
+            Op::VarTexBufSingle(op) => lod_computed(op.lod_mode),
+            Op::VarTexDual(op) => lod_computed(op.lod_mode),
+            Op::VarTexGradient(_) => true,
+            Op::VarTexSingle(op) => lod_computed(op.lod_mode),
+
+            Op::Clper(_) => true,
+            Op::WMask(_) => true,
             _ => false,
         }
     }

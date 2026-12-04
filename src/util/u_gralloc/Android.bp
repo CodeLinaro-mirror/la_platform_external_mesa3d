@@ -54,17 +54,17 @@ cc_defaults {
 
 cc_library_static {
     name: "_mesa_u_gralloc",
-    vendor: true,
     c_std: "c11",
     cpp_std: "c++17",
+    vendor: true,
     defaults: [
         "_mesa_u_gralloc_c_flags",
         "_mesa_u_gralloc_cpp_flags",
+        "c_args_for_u_gralloc",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
         "aosp_mesa3d_cpp_link_args",
         "aosp_mesa3d_cpp_project_args",
-        "c_args_for_u_gralloc",
     ],
     header_libs: select(os(), {
         "android": [

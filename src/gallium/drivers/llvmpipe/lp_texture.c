@@ -485,6 +485,23 @@ llvmpipe_memobj_create_from_handle(struct pipe_screen *pscreen,
       return &memobj->b;
    }
    free(memobj);
+#elif defined(PIPE_MEMORY_WIN32)
+   struct llvmpipe_memory_object *memobj = CALLOC_STRUCT(llvmpipe_memory_object);
+   if (!memobj)
+      return NULL;
+   pipe_reference_init(&memobj->reference, 1);
+
+   if ((handle->type == WINSYS_HANDLE_TYPE_WIN32_HANDLE ||
+        handle->type == WINSYS_HANDLE_TYPE_WIN32_NAME) &&
+       pscreen->import_memory_win32(pscreen,
+                                    handle->type == WINSYS_HANDLE_TYPE_WIN32_HANDLE ? handle->handle : NULL,
+                                    handle->type == WINSYS_HANDLE_TYPE_WIN32_NAME ? handle->name : NULL,
+                                    (struct pipe_memory_allocation **)&memobj->mem_alloc,
+                                    &memobj->size,
+                                    NULL)) {
+      return &memobj->b;
+   }
+   FREE(memobj);
 #endif
    return NULL;
 }
@@ -501,6 +518,8 @@ llvmpipe_memobj_destroy(struct pipe_screen *pscreen,
    {
 #ifdef PIPE_MEMORY_FD
       pscreen->free_memory_fd(pscreen, (struct pipe_memory_allocation *)lpmo->mem_alloc);
+#elif defined(PIPE_MEMORY_WIN32)
+      pscreen->free_memory_win32(pscreen, (struct pipe_memory_allocation *)lpmo->mem_alloc);
 #endif
       free(lpmo);
    }
@@ -1618,6 +1637,103 @@ llvmpipe_free_memory_fd(struct pipe_screen *screen,
 
 #endif
 
+#ifdef PIPE_MEMORY_WIN32
+static struct pipe_memory_allocation *
+llvmpipe_allocate_memory_win32(UNUSED struct pipe_screen *pscreen,
+                               uint64_t size,
+                               void **out_handle,
+                               const void *attributes,
+                               const void *name,
+                               bool *already_exists)
+{
+   struct llvmpipe_memory_allocation *alloc = CALLOC_STRUCT(llvmpipe_memory_allocation);
+   if (!alloc) {
+      if (already_exists)
+         *already_exists = false;
+      return NULL;
+   }
+
+   void *handle = NULL;
+   uint64_t alignment = 256;
+   os_get_page_size(&alignment);
+   alloc->cpu_addr = os_malloc_aligned_win32(size, alignment, &handle,
+                                             attributes, name, already_exists);
+   if (!alloc->cpu_addr)
+      goto fail;
+
+   alloc->handle = os_dup_handle_win32(handle);
+   if (!alloc->handle) {
+      os_free_win32(alloc->cpu_addr);
+      os_close_handle_win32(handle);
+      goto fail;
+   }
+
+   alloc->fd = -1;
+   alloc->size = MAX2(align64(size, alignment), alignment);
+   alloc->type = LLVMPIPE_MEMORY_FD_TYPE_OPAQUE;
+
+   *out_handle = handle;
+   return (struct pipe_memory_allocation *)alloc;
+
+fail:
+   FREE(alloc);
+   return NULL;
+}
+
+
+static bool
+llvmpipe_import_memory_win32(UNUSED struct pipe_screen *screen,
+                             void *handle,
+                             const void *name,
+                             struct pipe_memory_allocation **out_ptr,
+                             uint64_t *out_size,
+                             void **out_handle)
+{
+   struct llvmpipe_memory_allocation *alloc = CALLOC_STRUCT(llvmpipe_memory_allocation);
+   if (!alloc)
+      return false;
+
+   if (!os_import_memory_win32(handle, name, &alloc->cpu_addr,
+                               &alloc->size, &alloc->handle))
+      goto fail;
+
+   if (out_handle) {
+      *out_handle = os_dup_handle_win32(alloc->handle);
+      if (!*out_handle) {
+         os_free_win32(alloc->cpu_addr);
+         os_close_handle_win32(alloc->handle);
+         goto fail;
+      }
+   }
+
+   alloc->fd = -1;
+   alloc->type = LLVMPIPE_MEMORY_FD_TYPE_OPAQUE;
+
+   *out_ptr = (struct pipe_memory_allocation *)alloc;
+   *out_size = alloc->size;
+   return true;
+
+fail:
+   FREE(alloc);
+   return false;
+}
+
+
+static void
+llvmpipe_free_memory_win32(UNUSED struct pipe_screen *screen,
+                           struct pipe_memory_allocation *pmem)
+{
+   struct llvmpipe_memory_allocation *alloc = (struct llvmpipe_memory_allocation *)pmem;
+   if (alloc->type == LLVMPIPE_MEMORY_FD_TYPE_OPAQUE) {
+      os_free_win32(alloc->cpu_addr);
+      os_close_handle_win32(alloc->handle);
+   }
+
+   FREE(alloc);
+}
+
+#endif
+
 static void *
 llvmpipe_map_memory(struct pipe_screen *screen,
                     struct pipe_memory_allocation *pmem)
@@ -1916,6 +2032,11 @@ llvmpipe_init_screen_resource_funcs(struct pipe_screen *screen)
    screen->allocate_memory_fd = llvmpipe_allocate_memory_fd;
    screen->import_memory_fd = llvmpipe_import_memory_fd;
    screen->free_memory_fd = llvmpipe_free_memory_fd;
+#endif
+#ifdef PIPE_MEMORY_WIN32
+   screen->allocate_memory_win32 = llvmpipe_allocate_memory_win32;
+   screen->import_memory_win32 = llvmpipe_import_memory_win32;
+   screen->free_memory_win32 = llvmpipe_free_memory_win32;
 #endif
 #if defined(HAVE_LIBDRM) && defined(HAVE_LINUX_UDMABUF_H)
    screen->query_dmabuf_modifiers = llvmpipe_query_dmabuf_modifiers;

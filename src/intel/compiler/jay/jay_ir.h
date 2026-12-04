@@ -33,13 +33,13 @@ enum PACKED jay_file {
    FLAG = 4,
    UFLAG = FLAG | JAY_UNIFORM,
 
+   /** Accumulators: 32-bits values (per SIMT lane or uniform) */
+   ACCUM = 6,
+
    /** Address registers */
-   J_ADDRESS = 6 | JAY_UNIFORM,
+   J_ADDRESS = 8 | JAY_UNIFORM,
 
    /* Non-SSA files below: */
-
-   /** Accumulators: 32-bits values (per SIMT lane or uniform) */
-   ACCUM = 8,
 
    /** Inputs within Jay unit tests */
    TEST_FILE = 10,
@@ -54,7 +54,7 @@ enum PACKED jay_file {
    JAY_NUM_SSA_FILES = J_ADDRESS + 1,
 
    /* Set of files that the main RA (and not eg flag RA) allocates. */
-   JAY_NUM_RA_FILES = UFLAG + 1,
+   JAY_NUM_RA_FILES = ACCUM + 1,
    JAY_NUM_GRF_FILES = UGPR + 1,
 };
 static_assert(JAY_FILE_LAST <= 0b1111, "must fit in 4 bits (see jay_def)");
@@ -153,29 +153,6 @@ typedef struct jay_def {
    enum jay_size size:1;
 } jay_def;
 static_assert(sizeof(jay_def) == 8, "packed");
-
-/*
- * Construct an jay_def representing contiguous bare registers with no
- * associated SSA index, for use post-RA only.
- */
-static inline jay_def
-jay_bare_regs(enum jay_file file, uint16_t reg, unsigned count)
-{
-   assert(count > 0);
-   return (jay_def) {
-      ._payload = JAY_SENTINEL,
-      .reg = reg,
-      .file = file,
-      .num_values_m1 = count - 1,
-      .size = JAY_SIZE_32,
-   };
-}
-
-static inline jay_def
-jay_bare_reg(enum jay_file file, uint16_t reg)
-{
-   return jay_bare_regs(file, reg, 1);
-}
 
 /*
  * Set the register for a def (called by RA only). This drops the collect
@@ -344,6 +321,29 @@ jay_contiguous_def(enum jay_file file,
       .num_values_m1 = count - 1,
       .size = jay_size_from_bits(size),
    };
+}
+
+/*
+ * Construct an jay_def representing contiguous bare registers with no
+ * associated SSA index, for use post-RA only.
+ */
+static inline jay_def
+jay_bare_regs(enum jay_file file, unsigned size, uint16_t reg, unsigned count)
+{
+   assert(count > 0);
+   return (jay_def) {
+      ._payload = JAY_SENTINEL,
+      .reg = reg,
+      .file = file,
+      .num_values_m1 = count - 1,
+      .size = jay_size_from_bits(size),
+   };
+}
+
+static inline jay_def
+jay_bare_reg(enum jay_file file, unsigned size, uint16_t reg)
+{
+   return jay_bare_regs(file, size, reg, 1);
 }
 
 /*
@@ -547,6 +547,12 @@ jay_type_size_bits(enum jay_type t)
    return t & ~JAY_TYPE_BASE_MASK;
 }
 
+static inline unsigned
+jay_type_size_B(enum jay_type t)
+{
+   return jay_type_size_bits(t) / 8;
+}
+
 static inline enum jay_type
 jay_type_rebase(enum jay_type t, enum jay_type new_base)
 {
@@ -738,8 +744,8 @@ jay_src_type(const jay_inst *I, unsigned s)
    /* TODO: Do we want to allow zero-extension generally? */
    if (I->op == JAY_OPCODE_AND_U32_U16)
       return JAY_TYPE_U16;
-   else if (I->op == JAY_OPCODE_AND_SN_S32 && s == 0)
-      return jay_type(JAY_TYPE_S, jay_and_sN_s32_n(I));
+   else if (I->op == JAY_OPCODE_AND_SN && s == 0)
+      return jay_type(JAY_TYPE_S, jay_and_sN_n(I));
 
    /* Mixed-signedness integer dot product opcode */
    if (I->op == JAY_OPCODE_DP4A_SU && s == 2)
@@ -803,9 +809,6 @@ enum jay_block_type {
 
    /** A block reserved for post-RA spill lowering */
    JAY_BLOCK_SPILL,
-
-   /** A block containing accumulators mapped as GPRs */
-   JAY_BLOCK_ACCUM,
 
    JAY_BLOCK_TYPES,
 };
@@ -1001,6 +1004,10 @@ jay_clobbers_address_reg(const jay_inst *I)
 static inline unsigned
 jay_src_alignment(jay_shader *shader, const jay_inst *I, unsigned s)
 {
+   if (jay_is_flag(I->src[s])) {
+      return 1;
+   }
+
    /* SENDs operate on entire GRFs at a time, so align UGPRs to GRFs. */
    if (I->op == JAY_OPCODE_SEND && I->src[s].file == UGPR) {
       return jay_ugpr_per_grf(shader);
@@ -1044,6 +1051,10 @@ jay_src_alignment(jay_shader *shader, const jay_inst *I, unsigned s)
 static inline unsigned
 jay_dst_alignment(jay_shader *shader, const jay_inst *I)
 {
+   if (jay_is_flag(I->dst)) {
+      return 1;
+   }
+
    /* SENDs write entire GRFs, so align UGPRs to GRFs. Similarly for any
     * instructions involving accumulators:
     *
@@ -1216,14 +1227,20 @@ jay_def_stride(const jay_shader *shader, jay_def x)
    return jay_lookup_block(&shader->partition, x.reg, GPR).stride;
 }
 
-static inline enum jay_type
-jay_flag_type(jay_function *func)
+static inline unsigned
+jay_flag_bits(jay_function *func)
 {
    /* Flags can only be addressed as UW or UD as ARF sources, so we use 16-bit
     * values for flags even in SIMD8 - going smaller is pointless and opens us
     * up to GEN's many wonderful byte regioning restrictions.
     */
-   return jay_type(JAY_TYPE_U, MAX2(func->shader->dispatch_width, 16));
+   return MAX2(func->shader->dispatch_width, 16);
+}
+
+static inline enum jay_type
+jay_flag_type(jay_function *func)
+{
+   return jay_type(JAY_TYPE_U, jay_flag_bits(func));
 }
 
 /* Represents an allocated register number with file in the top 3 bits. */

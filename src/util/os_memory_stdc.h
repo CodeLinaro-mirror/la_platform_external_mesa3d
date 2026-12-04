@@ -53,6 +53,8 @@
 #define os_free_aligned(_ptr) _aligned_free(_ptr)
 #define os_realloc_aligned(_ptr, _oldsize, _newsize, _alignment) _aligned_realloc(_ptr, _newsize, _alignment)
 
+#include "os_memory_win32.h"
+
 #else
 
 #include "os_memory_aligned.h"

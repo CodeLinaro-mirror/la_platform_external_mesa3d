@@ -138,6 +138,9 @@ struct llvmpipe_memory_allocation
    uint64_t size;
    enum llvmpipe_memory_fd_type type;
    int mem_fd;
+#ifdef PIPE_MEMORY_WIN32
+   void *handle;
+#endif
 };
 
 struct llvmpipe_memory_object

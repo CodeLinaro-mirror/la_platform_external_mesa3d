@@ -17,10 +17,10 @@ use crate::ssa_value::{AllocSSA, SSAValueAllocator};
 use crate::swizzle::{AsmSwizzleWiden, SwizzleByte, SwizzleWord};
 use acorn::Acorn;
 use compiler::cfg::CFGBuilder;
-use compiler::enum_as_u8::EnumAsU8;
 use compiler::float16::F16;
 use kraid_hw_runner::{HwError, InvocationInfo, TestRunner};
 use mesa_util::bitview::BitViewable;
+use mesa_util::enum_as_u8::EnumAsU8;
 use rustc_hash::FxBuildHasher;
 
 /// Enables libpanfrost_decode logs for debugging purposes.
@@ -424,12 +424,18 @@ impl<'a> TestShaderBuilder<'a> {
             CFGBuilder::new();
         cfg.add_node(start_block.label, start_block);
 
-        let mut s = Shader {
-            model,
+        let entrypoint = Function {
+            is_entrypoint: true,
+            name: "main".to_string(),
+            blocks: cfg.as_cfg(false),
             ssa_alloc,
             phi_alloc: Default::default(),
-            blocks: cfg.as_cfg(false),
+        };
+
+        let mut s = Shader {
+            model,
             info,
+            functions: vec![entrypoint],
             constant_pool: Default::default(),
         };
         s.validate();
@@ -602,12 +608,18 @@ impl<'a> RawTestShaderBuilder<'a> {
             CFGBuilder::new();
         cfg.add_node(start_block.label, start_block);
 
-        let mut s = Shader {
-            model,
+        let entrypoint = Function {
+            is_entrypoint: true,
+            name: "main".to_string(),
+            blocks: cfg.as_cfg(false),
             ssa_alloc: Default::default(),
             phi_alloc: Default::default(),
-            blocks: cfg.as_cfg(false),
+        };
+
+        let mut s = Shader {
+            model,
             info,
+            functions: vec![entrypoint],
             constant_pool: Default::default(),
         };
 

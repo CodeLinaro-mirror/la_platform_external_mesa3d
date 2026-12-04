@@ -59,6 +59,7 @@ static const struct spirv_capabilities implemented_capabilities = {
    .CooperativeMatrixConversionsNV = true,
    .CooperativeMatrixTensorAddressingNV = true,
    .CooperativeMatrixBlockLoadsNV = true,
+   .CooperativeMatrixDecodeVectorNV = true,
    .CoreBuiltinsARM = true,
    .CullDistance = true,
    .DemoteToHelperInvocation = true,
@@ -2176,9 +2177,6 @@ vtn_handle_type(struct vtn_builder *b, SpvOp opcode,
 
    case SpvOpTypeStruct: {
       unsigned num_fields = count - 2;
-      vtn_fail_if(num_fields > 4096,
-                  "OpTypeStruct with %u members exceeds implementation limit",
-                  num_fields);
       val->type->base_type = vtn_base_type_struct;
       val->type->length = num_fields;
       val->type->members = vtn_alloc_array(b, struct vtn_type *, num_fields);
@@ -7159,35 +7157,30 @@ create_shader_name(struct vtn_builder *b)
       return;
 
    struct _mesa_string_buffer *buf = _mesa_string_buffer_create(b, 0);
-   if (!buf)
-      return;
-
-   bool ok = true;
-   for (unsigned i = 0; i < spec->num_entries && ok; i++) {
+   for (unsigned i = 0; i < spec->num_entries; i++) {
       struct nir_spirv_specialization_entry *entry = &spec->entries[i];
-      ok = _mesa_string_buffer_printf(buf, "spec[%u] =", entry->id);
-      for (unsigned j = 0; j < entry->size && ok;) {
+      _mesa_string_buffer_printf(buf, "spec[%u] =", entry->id);
+      for (unsigned j = 0; j < entry->size;) {
          if (entry->size - j >= 4) {
             uint32_t v;
             memcpy(&v, entry->data + j, 4);
-            ok = _mesa_string_buffer_printf(buf, " 0x%.8"PRIx32, v);
+            _mesa_string_buffer_printf(buf, " 0x%.8"PRIx32, v);
             j += 4;
          } else if (entry->size - j >= 2) {
             uint16_t v;
             memcpy(&v, entry->data + j, 2);
-            ok = _mesa_string_buffer_printf(buf, " 0x%.4"PRIx16, v);
+            _mesa_string_buffer_printf(buf, " 0x%.4"PRIx16, v);
             j += 2;
          } else {
-            ok = _mesa_string_buffer_printf(buf, " 0x%"PRIx8, entry->data[j]);
+            _mesa_string_buffer_printf(buf, " 0x%"PRIx8, entry->data[j]);
             j++;
          }
       }
-      if (ok)
-         ok = _mesa_string_buffer_append_char(buf, '\n');
+      _mesa_string_buffer_append_char(buf, '\n');
    }
 
-   if (ok)
-      b->shader->info.spec = ralloc_strdup(b->shader, buf->buf);
+   ralloc_steal(b->shader, buf->buf);
+   b->shader->info.spec = buf->buf;
    _mesa_string_buffer_destroy(buf);
 }
 

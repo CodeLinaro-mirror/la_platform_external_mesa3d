@@ -229,19 +229,19 @@ cc_defaults {
 
 cc_library_static {
     name: "mesa_util",
-    vendor: true,
     c_std: "c11",
     cpp_std: "c++17",
+    vendor: true,
     host_supported: true,
     defaults: [
+        "mesa_util_c_flags",
+        "mesa_util_cpp_flags",
         "_trial_msvc",
         "_trial_soong_c",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
         "aosp_mesa3d_cpp_link_args",
         "aosp_mesa3d_cpp_project_args",
-        "mesa_util_c_flags",
-        "mesa_util_cpp_flags",
     ],
     header_libs: [
         "inc_include",
@@ -386,8 +386,6 @@ cc_library_static {
     }),
     shared_libs: [
         "libdrm",
-        "libz",
-        "libzstd",
     ] + select(os(), {
         "android": [
             "libcutils",
@@ -395,21 +393,33 @@ cc_library_static {
             "liblog",
             "libnativewindow",
             "libsync",
+            "libz",
         ],
         default: [],
+    }) + select((arch(), os()), {
+        ("x86_64", "linux_glibc"): [
+            "libzstd",
+        ],
+        ("x86_64", "linux_musl"): [
+            "libzstd",
+        ],
+        ("arm64", "linux_musl"): [
+            "libzstd",
+        ],
+        (default, default): [],
     }),
 }
 
 cc_library_static {
     name: "mesa_util_clflush",
-    vendor: true,
     c_std: "c11",
+    vendor: true,
     host_supported: true,
     defaults: [
-        "aosp_mesa3d_c_link_args",
-        "aosp_mesa3d_c_project_args",
         "mesa_util_clflush_c_flags",
         "no_override_init_args",
+        "aosp_mesa3d_c_link_args",
+        "aosp_mesa3d_c_project_args",
     ],
     header_libs: select(arch(), {
         "x86_64": [
@@ -435,15 +445,15 @@ cc_library_static {
 
 cc_library_static {
     name: "mesa_util_clflushopt",
-    vendor: true,
     c_std: "c11",
+    vendor: true,
     host_supported: true,
     defaults: [
+        "mesa_util_clflushopt_c_flags",
+        "clflushopt_args",
+        "no_override_init_args",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
-        "clflushopt_args",
-        "mesa_util_clflushopt_c_flags",
-        "no_override_init_args",
     ],
     header_libs: select(arch(), {
         "x86_64": [
@@ -469,16 +479,16 @@ cc_library_static {
 
 cc_library_static {
     name: "mesa_util_simd",
-    vendor: true,
     c_std: "c11",
+    vendor: true,
     host_supported: true,
     defaults: [
+        "mesa_util_simd_c_flags",
         "_trial_msvc",
         "_trial_soong_c",
+        "sse41_args",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
-        "mesa_util_simd_c_flags",
-        "sse41_args",
     ],
     header_libs: [
         "inc_include",
@@ -491,13 +501,13 @@ cc_library_static {
 
 cc_library_static {
     name: "parson",
-    vendor: true,
     c_std: "c11",
+    vendor: true,
     host_supported: true,
     defaults: [
+        "parson_c_flags",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
-        "parson_c_flags",
     ],
     srcs: [
         "parson.c",
@@ -506,20 +516,20 @@ cc_library_static {
 
 cc_library_static {
     name: "xmlconfig",
-    vendor: true,
     c_std: "c11",
     cpp_std: "c++17",
+    vendor: true,
     host_supported: true,
     defaults: [
+        "xmlconfig_c_flags",
+        "xmlconfig_cpp_flags",
         "_trial_msvc",
         "_trial_soong_c",
+        "c_xmlconfig_arg",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
         "aosp_mesa3d_cpp_link_args",
         "aosp_mesa3d_cpp_project_args",
-        "c_xmlconfig_arg",
-        "xmlconfig_c_flags",
-        "xmlconfig_cpp_flags",
     ],
     header_libs: [
         "inc_include",
@@ -562,8 +572,6 @@ cc_library_static {
     }),
     shared_libs: [
         "libdrm",
-        "libz",
-        "libzstd",
     ] + select(os(), {
         "android": [
             "libcutils",
@@ -571,7 +579,19 @@ cc_library_static {
             "liblog",
             "libnativewindow",
             "libsync",
+            "libz",
         ],
         default: [],
+    }) + select((arch(), os()), {
+        ("x86_64", "linux_glibc"): [
+            "libzstd",
+        ],
+        ("x86_64", "linux_musl"): [
+            "libzstd",
+        ],
+        ("arm64", "linux_musl"): [
+            "libzstd",
+        ],
+        (default, default): [],
     }),
 }

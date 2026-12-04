@@ -40,19 +40,19 @@ cc_defaults {
 
 cc_library_shared {
     name: "vulkan.lvp",
-    vendor: true,
     c_std: "c11",
     cpp_std: "c++17",
+    vendor: true,
     host_supported: true,
     defaults: [
+        "vulkan_lvp_c_flags",
+        "vulkan_lvp_cpp_flags",
+        "ld_args_bsymbolic",
+        "ld_args_gc_sections",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
         "aosp_mesa3d_cpp_link_args",
         "aosp_mesa3d_cpp_project_args",
-        "ld_args_bsymbolic",
-        "ld_args_gc_sections",
-        "vulkan_lvp_c_flags",
-        "vulkan_lvp_cpp_flags",
     ],
     header_libs: [
         "inc_gallium",
@@ -121,8 +121,6 @@ cc_library_shared {
     }),
     shared_libs: [
         "libdrm",
-        "libz",
-        "libzstd",
     ] + select(os(), {
         "android": [
             "libcutils",
@@ -131,8 +129,20 @@ cc_library_shared {
             "libnativewindow",
             "libsync",
             "libui",
+            "libz",
         ],
         default: [],
+    }) + select((arch(), os()), {
+        ("x86_64", "linux_glibc"): [
+            "libzstd",
+        ],
+        ("x86_64", "linux_musl"): [
+            "libzstd",
+        ],
+        ("arm64", "linux_musl"): [
+            "libzstd",
+        ],
+        (default, default): [],
     }),
     whole_static_libs: [
         "lavapipe_st",

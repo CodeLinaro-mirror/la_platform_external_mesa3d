@@ -215,8 +215,12 @@ is_pos_prim_export(amd_gfx_level gfx_level, const Instruction* instr)
 static bool
 is_pops_end_export(Program* program, const Instruction* instr)
 {
-   return program->gfx_level >= GFX11 && instr->opcode == aco_opcode::exp &&
-          instr->exp().dest <= V_008DFC_SQ_EXP_NULL && program->has_pops_overlapped_waves_wait;
+   if (program->gfx_level < GFX11 || !program->has_pops_overlapped_waves_wait ||
+       program->stage.hw != AC_HW_PIXEL_SHADER)
+      return false;
+   return (instr->opcode == aco_opcode::exp && instr->exp().dest <= V_008DFC_SQ_EXP_NULL) ||
+          instr->opcode == aco_opcode::p_jump_to_epilog ||
+          instr->opcode == aco_opcode::p_end_with_regs || instr->opcode == aco_opcode::s_setpc_b64;
 }
 
 static bool
@@ -1139,6 +1143,7 @@ needs_exec_mask(const Instruction* instr)
       case aco_opcode::p_end_wqm:
       case aco_opcode::p_init_scratch: return instr->reads_exec();
       case aco_opcode::p_start_linear_vgpr: return instr->operands.size();
+      case aco_opcode::p_end_with_regs: return true;
       default: break;
       }
    }
@@ -1782,7 +1787,7 @@ parse_depctr_wait(const Instruction* instr)
    } else if (instr->isVALU()) {
       res.sa_exec = 0;
       for (const Definition& def : instr->definitions) {
-         if (def.regClass().type() == RegType::sgpr) {
+         if (def.regClass().type() == RegType::sgpr && def.physReg() != sgpr_null) {
             res.sa_sdst = 0;
             /* Notably, this is the only exception, even VALU that
              * reads exec doesn't implicitly wait for va_exec.
