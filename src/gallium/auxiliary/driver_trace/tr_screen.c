@@ -572,6 +572,83 @@ trace_screen_free_memory_fd(struct pipe_screen *_screen,
    trace_dump_call_end();
 }
 
+static struct pipe_memory_allocation *
+trace_screen_allocate_memory_win32(struct pipe_screen *_screen,
+                                   uint64_t size,
+                                   void **handle,
+                                   const void *attributes,
+                                   const void *name,
+                                   bool *already_exists)
+{
+   struct trace_screen *tr_scr = trace_screen(_screen);
+   struct pipe_screen *screen = tr_scr->screen;
+   struct pipe_memory_allocation *result;
+
+   trace_dump_call_begin("pipe_screen", "allocate_memory_win32");
+
+   trace_dump_arg(ptr, screen);
+   trace_dump_arg(uint, size);
+   trace_dump_arg(ptr, handle);
+   trace_dump_arg(ptr, attributes);
+   trace_dump_arg(ptr, name);
+   trace_dump_arg(ptr, already_exists);
+
+   result = screen->allocate_memory_win32(screen, size, handle, attributes, name, already_exists);
+
+   trace_dump_ret(ptr, result);
+
+   trace_dump_call_end();
+
+   return result;
+}
+
+static bool
+trace_screen_import_memory_win32(struct pipe_screen *_screen,
+                                 void *handle,
+                                 const void *name,
+                                 struct pipe_memory_allocation **pmem,
+                                 uint64_t *size,
+                                 void **out_handle)
+{
+   struct trace_screen *tr_scr = trace_screen(_screen);
+   struct pipe_screen *screen = tr_scr->screen;
+   bool result;
+
+   trace_dump_call_begin("pipe_screen", "import_memory_win32");
+
+   trace_dump_arg(ptr, screen);
+   trace_dump_arg(ptr, handle);
+   trace_dump_arg(ptr, name);
+   trace_dump_arg(ptr, pmem);
+   trace_dump_arg(ptr, size);
+   trace_dump_arg(ptr, out_handle);
+
+   result = screen->import_memory_win32(screen, handle, name, pmem, size, out_handle);
+
+   trace_dump_ret(bool, result);
+
+   trace_dump_call_end();
+
+   return result;
+}
+
+static void
+trace_screen_free_memory_win32(struct pipe_screen *_screen,
+                               struct pipe_memory_allocation *pmem)
+{
+   struct trace_screen *tr_scr = trace_screen(_screen);
+   struct pipe_screen *screen = tr_scr->screen;
+
+   trace_dump_call_begin("pipe_screen", "free_memory_win32");
+
+   trace_dump_arg(ptr, screen);
+   trace_dump_arg(ptr, pmem);
+
+   screen->free_memory_win32(screen, pmem);
+
+   trace_dump_call_end();
+}
+
 static bool
 trace_screen_resource_bind_backing(struct pipe_screen *_screen,
                                    struct pipe_resource *resource,
@@ -1489,8 +1566,11 @@ trace_screen_create(struct pipe_screen *screen)
    tr_scr->base.resource_from_handle = trace_screen_resource_from_handle;
    tr_scr->base.allocate_memory = trace_screen_allocate_memory;
    SCR_INIT(allocate_memory_fd);
+   SCR_INIT(allocate_memory_win32);
+   SCR_INIT(import_memory_win32);
    tr_scr->base.free_memory = trace_screen_free_memory;
    SCR_INIT(free_memory_fd);
+   SCR_INIT(free_memory_win32);
    tr_scr->base.map_memory = trace_screen_map_memory;
    tr_scr->base.unmap_memory = trace_screen_unmap_memory;
    SCR_INIT(query_memory_info);

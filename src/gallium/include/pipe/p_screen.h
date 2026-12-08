@@ -698,6 +698,32 @@ struct pipe_screen {
                           struct pipe_memory_allocation *pmem);
 
    /**
+    * Allocate Win32 handle-based memory to be bound to resources.
+    */
+   struct pipe_memory_allocation *(*allocate_memory_win32)(struct pipe_screen *screen,
+                                                           uint64_t size,
+                                                           void **handle,
+                                                           const void *attributes,
+                                                           const void *name,
+                                                           bool *already_exists);
+
+   /**
+    * Import memory from a Win32 handle or object name.
+    */
+   bool (*import_memory_win32)(struct pipe_screen *screen,
+                               void *handle,
+                               const void *name,
+                               struct pipe_memory_allocation **pmem,
+                               uint64_t *size,
+                               void **out_handle);
+
+   /**
+    * Free previously allocated Win32 handle-based memory.
+    */
+   void (*free_memory_win32)(struct pipe_screen *screen,
+                             struct pipe_memory_allocation *pmem);
+
+   /**
     * Bind memory to a resource.
     */
    bool (*resource_bind_backing)(struct pipe_screen *screen,

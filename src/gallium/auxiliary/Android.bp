@@ -230,18 +230,18 @@ cc_defaults {
 
 cc_library_static {
     name: "gallium",
-    vendor: true,
     c_std: "c11",
     cpp_std: "c++17",
+    vendor: true,
     host_supported: true,
     defaults: [
+        "gallium_c_flags",
+        "gallium_cpp_flags",
         "_trial_msvc",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
         "aosp_mesa3d_cpp_link_args",
         "aosp_mesa3d_cpp_project_args",
-        "gallium_c_flags",
-        "gallium_cpp_flags",
     ],
     header_libs: [
         "inc_compiler",
@@ -341,8 +341,6 @@ cc_library_static {
     }),
     shared_libs: [
         "libdrm",
-        "libz",
-        "libzstd",
     ] + select(os(), {
         "android": [
             "libcutils",
@@ -350,25 +348,37 @@ cc_library_static {
             "liblog",
             "libnativewindow",
             "libsync",
+            "libz",
         ],
         default: [],
+    }) + select((arch(), os()), {
+        ("x86_64", "linux_glibc"): [
+            "libzstd",
+        ],
+        ("x86_64", "linux_musl"): [
+            "libzstd",
+        ],
+        ("arm64", "linux_musl"): [
+            "libzstd",
+        ],
+        (default, default): [],
     }),
 }
 
 cc_library_static {
     name: "galliumvl",
-    vendor: true,
     c_std: "c11",
     cpp_std: "c++17",
+    vendor: true,
     host_supported: true,
     defaults: [
+        "galliumvl_c_flags",
+        "galliumvl_cpp_flags",
         "_trial_msvc",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
         "aosp_mesa3d_cpp_link_args",
         "aosp_mesa3d_cpp_project_args",
-        "galliumvl_c_flags",
-        "galliumvl_cpp_flags",
     ],
     header_libs: [
         "inc_compiler",
@@ -423,8 +433,6 @@ cc_library_static {
     }),
     shared_libs: [
         "libdrm",
-        "libz",
-        "libzstd",
     ] + select(os(), {
         "android": [
             "libcutils",
@@ -432,25 +440,37 @@ cc_library_static {
             "liblog",
             "libnativewindow",
             "libsync",
+            "libz",
         ],
         default: [],
+    }) + select((arch(), os()), {
+        ("x86_64", "linux_glibc"): [
+            "libzstd",
+        ],
+        ("x86_64", "linux_musl"): [
+            "libzstd",
+        ],
+        ("arm64", "linux_musl"): [
+            "libzstd",
+        ],
+        (default, default): [],
     }),
 }
 
 cc_library_static {
     name: "galliumvl_stub",
-    vendor: true,
     c_std: "c11",
     cpp_std: "c++17",
+    vendor: true,
     host_supported: true,
     defaults: [
+        "galliumvl_stub_c_flags",
+        "galliumvl_stub_cpp_flags",
         "_trial_msvc",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
         "aosp_mesa3d_cpp_link_args",
         "aosp_mesa3d_cpp_project_args",
-        "galliumvl_stub_c_flags",
-        "galliumvl_stub_cpp_flags",
     ],
     header_libs: [
         "inc_gallium",
@@ -494,8 +514,6 @@ cc_library_static {
     }),
     shared_libs: [
         "libdrm",
-        "libz",
-        "libzstd",
     ] + select(os(), {
         "android": [
             "libcutils",
@@ -503,24 +521,36 @@ cc_library_static {
             "liblog",
             "libnativewindow",
             "libsync",
+            "libz",
         ],
         default: [],
+    }) + select((arch(), os()), {
+        ("x86_64", "linux_glibc"): [
+            "libzstd",
+        ],
+        ("x86_64", "linux_musl"): [
+            "libzstd",
+        ],
+        ("arm64", "linux_musl"): [
+            "libzstd",
+        ],
+        (default, default): [],
     }),
 }
 
 cc_library_static {
     name: "galliumvlwinsys",
-    vendor: true,
     c_std: "c11",
     cpp_std: "c++17",
+    vendor: true,
     host_supported: true,
     defaults: [
+        "galliumvlwinsys_c_flags",
+        "galliumvlwinsys_cpp_flags",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
         "aosp_mesa3d_cpp_link_args",
         "aosp_mesa3d_cpp_project_args",
-        "galliumvlwinsys_c_flags",
-        "galliumvlwinsys_cpp_flags",
     ],
     header_libs: [
         "inc_gallium",
@@ -567,8 +597,6 @@ cc_library_static {
     }),
     shared_libs: [
         "libdrm",
-        "libz",
-        "libzstd",
     ] + select(os(), {
         "android": [
             "libcutils",
@@ -576,7 +604,19 @@ cc_library_static {
             "liblog",
             "libnativewindow",
             "libsync",
+            "libz",
         ],
         default: [],
+    }) + select((arch(), os()), {
+        ("x86_64", "linux_glibc"): [
+            "libzstd",
+        ],
+        ("x86_64", "linux_musl"): [
+            "libzstd",
+        ],
+        ("arm64", "linux_musl"): [
+            "libzstd",
+        ],
+        (default, default): [],
     }),
 }

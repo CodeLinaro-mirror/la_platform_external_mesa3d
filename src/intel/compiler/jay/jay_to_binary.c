@@ -90,15 +90,32 @@ to_gen_operand(jay_function *f,
    }
 
    if (jay_is_imm(d)) {
-      /* Immediates have size restrictions but can zero extend */
+      uint32_t imm = jay_as_uint(d);
+
+      /* Immediates have size restrictions but can sign/zero extend */
       if (jay_type_size_bits(type) == 64) {
          type = jay_type_resize(type, 32);
       } else if (jay_num_isa_srcs(I) == 3) {
-         assert(jay_as_uint(d) <= UINT16_MAX);
-         type = JAY_TYPE_U16;
+         /* First apply sign-extend so we get the logical 32-bit immediate */
+         if (jay_base_type(type) == JAY_TYPE_S) {
+            imm = util_sign_extend(imm, jay_type_size_bits(type));
+         }
+
+         if (jay_type_is_any_float(type)) {
+            /* Float types need to match */
+            assert(imm <= UINT16_MAX && type == JAY_TYPE_F16);
+         } else if (jay_base_type(type) == JAY_TYPE_S &&
+                    (int16_t) imm == (int32_t) imm) {
+            /* Sign-extend 16-bit */
+            type = JAY_TYPE_S16;
+         } else {
+            /* Zero-extend 16-bit */
+            assert(imm <= UINT16_MAX);
+            type = JAY_TYPE_U16;
+         }
       }
 
-      R = gen_imm_ud(jay_as_uint(d));
+      R = gen_imm_ud(imm);
    } else if (jay_is_null(d)) {
       R = gen_null();
    } else if (d.file == UGPR || (d.file == ACCUM && I->uniform)) {
@@ -122,11 +139,9 @@ to_gen_operand(jay_function *f,
       if (jay_num_values(d) > jay_type_vector_length(type) &&
           (I->uniform || I->op == JAY_OPCODE_MOV || I->op == JAY_OPCODE_CVT)) {
          unsigned simd_width = jay_simd_width_physical(f->shader, I);
-         uint32_t type_bits = jay_type_size_bits(type);
-         unsigned stride_bits = type_bits;
 
          R = gen_byte_offset(devinfo, R,
-                             simd_offs * simd_width * stride_bits / 8);
+                             simd_offs * simd_width * jay_type_size_B(type));
       }
 
       /* Some operations have special restrictions on the destination stride,
@@ -158,8 +173,8 @@ to_gen_operand(jay_function *f,
          }
       }
    } else if (d.file == GPR || d.file == ACCUM) {
-      uint32_t type_bits = jay_type_size_bits(type);
-      unsigned stride_bits = jay_stride_to_bits(block.stride);
+      uint32_t type_B = jay_type_size_B(type);
+      unsigned stride_B = jay_stride_to_bits(block.stride) / 8;
       unsigned simd_width_instr = jay_simd_width_physical(f->shader, I);
       unsigned simd_width_block = f->shader->dispatch_width >> block.split;
 
@@ -176,7 +191,7 @@ to_gen_operand(jay_function *f,
          offset_B = (reg_w & 1) * 2 * f->shader->dispatch_width;
       } else {
          /* Treat low bits as an offset in 2-byte words into the GRF */
-         unsigned mask = BITFIELD_MASK(stride_bits / 32);
+         unsigned mask = BITFIELD_MASK(stride_B / 4);
          grf += ((reg_w & ~mask) / 2) * subblock_grf;
          offset_B = (reg_w & mask) * 2;
       }
@@ -199,16 +214,16 @@ to_gen_operand(jay_function *f,
       unsigned grf_size_B = jay_grf_size_B(f->shader);
       unsigned subblock_B = (block.len_gpr / 2) * subblock_grf * grf_size_B;
       unsigned subblock_offs_B = subblock_idx * subblock_B;
-      unsigned local_offs_B = offs_in_subblock_lanes * (stride_bits / 8);
+      unsigned local_offs_B = offs_in_subblock_lanes * stride_B;
 
       R = gen_byte_offset(devinfo, R, subblock_offs_B + local_offs_B);
 
-      if (stride_bits == (type_bits * 4)) {
+      if (stride_B == (type_B * 4)) {
          R = gen_restride(R, 8, 2, 4);
-      } else if (stride_bits == (type_bits * 2)) {
+      } else if (stride_B == (type_B * 2)) {
          R = gen_restride(R, 4, 2, 2);
       } else {
-         assert(stride_bits == type_bits);
+         assert(stride_B == type_B);
       }
 
       /* Broadcast is equivalent to <8, 8, 1> for SIMD1 instructions. Use that
@@ -277,7 +292,7 @@ static const struct {
    OP(ADD_RTNE, ADD, 2),
    OP(AND, AND, 2),
    OP(AND_U32_U16, AND, 2),
-   OP(AND_SN_S32, AND, 2),
+   OP(AND_SN, AND, 2),
    OP(ASR, ASR, 2),
    OP(AVG, AVG, 2),
    OP(BFE, BFE, 3),
@@ -580,13 +595,16 @@ emit(struct jay_codegen *jc,
    case JAY_OPCODE_MOV_INDIRECT:
       /* UGPR broadcasts are both useless (degrading to a plain move) and would
        * generate incorrect code (since we do not zero out the offset). Just
-       * assert that we don't see them, we handled them during isel.
+       * assert that we don't see them, we handled them during isel.  Sub-dword
+       * reads can select a byte or word within a scalar UGPR.
        */
       assert(I->src[0].file == GPR ||
-             (I->src[0].file == UGPR && jay_num_values(I->src[0]) > 1));
+             (I->src[0].file == UGPR &&
+              (jay_num_values(I->src[0]) > 1 ||
+               jay_type_size_bits(I->type) < 32)));
 
       gen->src[0] = gen_grf(0, I->src[1].reg);
-      gen->src[0].type = GEN_TYPE_UD;
+      gen->src[0].type = to_gen_reg_type(I->type);
       gen->src[0].indirect = true;
       gen->src[0].addr_imm = 0;
 

@@ -28,6 +28,7 @@
 #include "drm-uapi/drm_fourcc.h"
 #include "drm-uapi/drm.h"
 #include <xf86drm.h>
+#include "c11/time.h"
 
 #include "anv_private.h"
 #include "anv_measure.h"
@@ -1067,6 +1068,19 @@ VkResult anv_CreateDevice(
          goto fail_alloc_device_bo;
    }
 
+   if (intel_device_info_memory_urb_size_per_slice(device->info) &&
+       !intel_device_info_memory_urb_is_allocated_in_stolen(device->info)) {
+      const uint64_t buffer_size = intel_device_info_memory_urb_size_per_slice(device->info) *
+                                   device->info->subslice_total;
+
+      result = anv_device_alloc_bo(device, "urb_memory", buffer_size,
+                                   ANV_BO_ALLOC_INTERNAL, 0,
+                                   &device->urb_memory_bo);
+      ANV_DMR_BO_ALLOC(&device->vk.base, device->urb_memory_bo, result);
+      if (result != VK_SUCCESS)
+         goto fail_alloc_device_bo;
+   }
+
    struct anv_address wa_addr = (struct anv_address) {
       .bo = device->workaround_bo,
    };
@@ -1311,6 +1325,10 @@ VkResult anv_CreateDevice(
    BITSET_CLEAR(device->gfx_dirty_state, ANV_GFX_STATE_SO_DECL_LIST);
    /* Only programmed when line stipple is enabled, avoids PIPE_CONTROL */
    BITSET_CLEAR(device->gfx_dirty_state, ANV_GFX_STATE_LINE_STIPPLE);
+   /* Only programmed when detecting a change to non standard locations,
+    * always reprogrammed to default at end of command buffer.
+    */
+   BITSET_CLEAR(device->gfx_dirty_state, ANV_GFX_STATE_SAMPLE_PATTERN);
 
    if (device->info->ver < 11)
       BITSET_CLEAR(device->gfx_dirty_state, ANV_GFX_STATE_VF_SGVS_2);
@@ -1318,8 +1336,6 @@ VkResult anv_CreateDevice(
       BITSET_CLEAR(device->gfx_dirty_state, ANV_GFX_STATE_PRIMITIVE_REPLICATION);
       BITSET_CLEAR(device->gfx_dirty_state, ANV_GFX_STATE_DEPTH_BOUNDS);
    }
-   if (!device->vk.enabled_extensions.EXT_sample_locations)
-      BITSET_CLEAR(device->gfx_dirty_state, ANV_GFX_STATE_SAMPLE_PATTERN);
    if (!device->vk.enabled_extensions.KHR_fragment_shading_rate) {
       BITSET_CLEAR(device->gfx_dirty_state, ANV_GFX_STATE_CPS);
    }
@@ -1430,6 +1446,10 @@ VkResult anv_CreateDevice(
       }
    }
  fail_alloc_device_bo:
+   if (device->urb_memory_bo) {
+      ANV_DMR_BO_FREE(&device->vk.base, device->urb_memory_bo);
+      anv_device_release_bo(device, device->urb_memory_bo);
+   }
    if (device->mem_fence_bo) {
       ANV_DMR_BO_FREE(&device->vk.base, device->mem_fence_bo);
       anv_device_release_bo(device, device->mem_fence_bo);
@@ -1579,6 +1599,10 @@ void anv_DestroyDevice(
    }
    ANV_DMR_BO_FREE(&device->vk.base, device->workaround_bo);
    anv_device_release_bo(device, device->workaround_bo);
+   if (device->urb_memory_bo) {
+      ANV_DMR_BO_FREE(&device->vk.base, device->urb_memory_bo);
+      anv_device_release_bo(device, device->urb_memory_bo);
+   }
    if (device->dummy_aux_bo) {
       ANV_DMR_BO_FREE(&device->vk.base, device->dummy_aux_bo);
       anv_device_release_bo(device, device->dummy_aux_bo);
@@ -1678,7 +1702,7 @@ anv_vma_alloc(struct anv_device *device,
    uint64_t addr = 0;
    *out_vma_heap = anv_vma_heap_for_flags(device, alloc_flags);
 
-   if (alloc_flags & ANV_BO_ALLOC_CLIENT_VISIBLE_ADDRESS) {
+   if (alloc_flags & ANV_BO_ALLOC_CAPTURE_REPLAY) {
       assert(*out_vma_heap == &device->vma_hi ||
              *out_vma_heap == &device->vma_dynamic_visible ||
              *out_vma_heap == &device->vma_trtt ||
@@ -1835,8 +1859,8 @@ VkResult anv_AllocateMemory(
    if (!mem_heap->is_local_mem)
       alloc_flags |= ANV_BO_ALLOC_NO_LOCAL_MEM;
 
-   if (mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT)
-      alloc_flags |= ANV_BO_ALLOC_CLIENT_VISIBLE_ADDRESS;
+   if (mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT)
+      alloc_flags |= ANV_BO_ALLOC_CAPTURE_REPLAY;
 
    if (mem_type->propertyFlags & VK_MEMORY_PROPERTY_PROTECTED_BIT)
       alloc_flags |= ANV_BO_ALLOC_PROTECTED;
@@ -1986,16 +2010,6 @@ VkResult anv_AllocateMemory(
          goto fail;
       }
 
-      if ((mem->vk.alloc_flags &
-           VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT) &&
-          !(mem->bo->alloc_flags & ANV_BO_ALLOC_CLIENT_VISIBLE_ADDRESS)) {
-         result = vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
-                            "The same BO was imported without BDA and then "
-                            "reimported for capture/replay.");
-         anv_device_release_bo(device, mem->bo);
-         goto fail;
-      }
-
       /* From the Vulkan spec:
        *
        *    "Importing memory from a file descriptor transfers ownership of
@@ -2027,16 +2041,6 @@ VkResult anv_AllocateMemory(
                                                   &mem->bo);
       if (result != VK_SUCCESS)
          goto fail;
-
-      if ((mem->vk.alloc_flags &
-           VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT) &&
-          !(mem->bo->alloc_flags & ANV_BO_ALLOC_CLIENT_VISIBLE_ADDRESS)) {
-         result = vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
-                            "The same BO was imported without BDA and then "
-                            "reimported for capture/replay.");
-         anv_device_release_bo(device, mem->bo);
-         goto fail;
-      }
 
       goto success;
    }

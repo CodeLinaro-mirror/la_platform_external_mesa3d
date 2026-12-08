@@ -445,6 +445,9 @@ Core Mesa environment variables
       * - ``ctxroll``
         - Context rolls
         - ``RADV``
+      * - ``rdp``
+        - Radeon Developer Panel connection. Implicitly enables ``rgp``.
+        - ``RADV``
 
    - Creating RMV captures requires the ``scripts/setup.sh`` script in the
      Radeon Developer Tools folder to be run beforehand
@@ -1355,7 +1358,7 @@ Teflon environment variables
 .. envvar:: TEFLON_TEST_DATA
 
    Points to a directory containing models (``.tflite`` files) to be executed by
-   `test_teflon`. Usually, this is set to ``src/gallium/targets/teflon/tests``.
+   `test_teflon`. Usually, this is set to ``$BUILD/src/gallium/targets/teflon/tests``.
 
 .. envvar:: TEFLON_TEST_DELEGATE
 
@@ -2027,6 +2030,14 @@ RadeonSI driver environment variables
       Disable all optimizations.
    ``ibcachesflush``
       Flush all caches at the beginning of IBs.
+   ``bo_history``
+      Logs BO VA operations and CS flushes.
+   ``bo_all``
+      Always add all BOs to CS. Useful to debug VM FAULT issues.
+   ``nodma``
+      Disable SDMA-copy for DRI_PRIME.
+   ``nocompute``
+      Disable compute queues use.
 
 r600 driver environment variables
 ---------------------------------
@@ -2275,32 +2286,6 @@ PowerVR driver environment variables
    A comma-separated list of debug options. Use ``PVR_DEBUG=help`` to
    print a list of available options.
 
-.. envvar:: ROGUE_DEBUG
-
-   a comma-separated list of named flags for the Rogue compiler,
-   which do various things:
-
-   ``nir``
-      Print the input NIR to stdout.
-   ``nir_passes``
-      Print the output of each NIR pass to stdout.
-   ``ir``
-      Print the input Rogue IR to stdout.
-   ``ir_passes``
-      Print the output of each Rogue IR pass to stdout.
-   ``ir_details``
-      Includes additional details when printing Rogue IR.
-   ``vld_skip``
-      Skips the compiler validation step.
-   ``vld_nonfatal``
-      Prints all the validation errors instead of stopping after the first.
-
-.. envvar:: ROGUE_COLOR
-
-   if set to ``auto`` Rogue IR will be colorized if stdout is not a pipe.
-   Color is forced off if set to ``off``/``0`` or on if set to ``on``/``1``.
-   Defaults to ``auto``.
-
 .. envvar:: PCO_DEBUG
 
    A comma-separated list of named flags for the PCO compiler,
@@ -2333,11 +2318,14 @@ PowerVR driver environment variables
    ``no_dma_cache``
       Disable DMA cache.
 
+   ``preamble``
+      Enable preamble shader.
+
 .. envvar:: PCO_SKIP_PASSES
 
    A comma-separated list of passes to skip.
 
-.. envvar:: PCO_PRINT
+.. envvar:: PCO_DEBUG_PRINT
 
    A comma-separated list of named flags for the PCO compiler,
    which control debug printing options:

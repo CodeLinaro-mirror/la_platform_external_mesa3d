@@ -42,17 +42,17 @@ cc_defaults {
 
 cc_library_static {
     name: "freedreno_drm",
-    vendor: true,
     c_std: "c11",
     cpp_std: "c++17",
+    vendor: true,
     defaults: [
+        "freedreno_drm_c_flags",
+        "freedreno_drm_cpp_flags",
+        "no_override_init_args",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
         "aosp_mesa3d_cpp_link_args",
         "aosp_mesa3d_cpp_project_args",
-        "freedreno_drm_c_flags",
-        "freedreno_drm_cpp_flags",
-        "no_override_init_args",
     ],
     header_libs: select((arch(), os()), {
         ("arm64", "android"): [
@@ -128,7 +128,6 @@ cc_library_static {
             "libnativewindow",
             "libsync",
             "libz",
-            "libzstd",
         ],
         (default, default): [],
     }),

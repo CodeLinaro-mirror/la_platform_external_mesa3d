@@ -268,8 +268,8 @@ struct lvp_device_memory {
    void *map;
    enum lvp_device_memory_type memory_type;
    int backed_fd;
-#ifdef VK_USE_PLATFORM_WIN32_KHR
-   HANDLE backed_handle;
+#if defined(PIPE_MEMORY_WIN32) && defined(VK_USE_PLATFORM_WIN32_KHR)
+   void *backed_handle;
 #endif
 };
 

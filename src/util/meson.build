@@ -77,6 +77,7 @@ files_mesa_util = files(
   'os_file.c',
   'os_file_notify.c',
   'os_memory_fd.c',
+  'os_memory_win32.c',
   'os_misc.c',
   'os_misc.h',
   'os_socket.c',
@@ -343,6 +344,7 @@ if with_perfetto
   files_mesa_util += files(
     'perf/u_perfetto.cc',
     'perf/u_perfetto.h',
+    'perf/u_perfetto_api.h',
   )
   deps_for_libmesa_util += dep_perfetto
 endif
@@ -392,7 +394,11 @@ _libmesa_util = static_library(
 # hashed, and in practice it did in Freedreno and Intel drivers.
 # Forcing 2 flags below prevents it.
 idep_mesautil = declare_dependency(
-  sources : [shader_stats_h],
+  # While C targets pick up a dependency on u_format_gen.h from
+  # deps_for_libmesa_util -> idep_mesautilformat, rust targets don't recurse, so
+  # each user would each have to add idep_mesautilformat to their dependencies.
+  # Add it to the sources here so rust targets pick up the dep automatically.
+  sources : [shader_stats_h, u_format_gen_h],
   link_with : _libmesa_util,
   compile_args : [ '-DXXH_FORCE_ALIGN_CHECK=0', '-DXXH_FORCE_MEMORY_ACCESS=0' ],
   include_directories : [inc_util],
