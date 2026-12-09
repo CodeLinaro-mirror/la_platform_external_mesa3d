@@ -943,6 +943,8 @@ struct pipe_caps {
    bool fake_sw_msaa;
    bool texture_query_lod;
    bool sample_shading;
+   /* Fragment shader support for the GLES sample-variable extensions. */
+   bool fs_sample_variables;
    bool texture_gather_offsets;
    bool vs_window_space_position;
    bool draw_indirect;
@@ -1101,6 +1103,7 @@ struct pipe_caps {
    bool glsl_bindless_handles_are_32bit;
    bool polygon_stipple;
    bool disable_custom_border_color_caching;
+   bool needs_split_planar_samplers;
 
    int accelerated;
    int min_texel_offset;

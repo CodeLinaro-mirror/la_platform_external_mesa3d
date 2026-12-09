@@ -30,6 +30,7 @@
 #include <assert.h>
 #include <stdint.h>
 #include "drm-uapi/drm_fourcc.h"
+#include "c11/time.h"
 
 #ifdef HAVE_VALGRIND
 #include <valgrind.h>
@@ -154,11 +155,6 @@ struct intel_perf_query_result;
 #include "util/log.h"
 #include "wsi_common.h"
 
-/* The "RAW" clocks on Linux are called "FAST" on FreeBSD */
-#if !defined(CLOCK_MONOTONIC_RAW) && defined(CLOCK_MONOTONIC_FAST)
-#define CLOCK_MONOTONIC_RAW CLOCK_MONOTONIC_FAST
-#endif
-
 #define NSEC_PER_SEC 1000000000ull
 
 /* 3DSTATE_BINDING_TABLE_POINTERS_*::PointertoBindingTable resolution */
@@ -203,10 +199,52 @@ get_max_vbs(const struct intel_device_info *devinfo) {
  */
 #define ANV_COLOR_OUTPUT_UNKNOWN  (0xfd)
 
+static inline uint32_t
+anv_get_fs_color_map(const struct vk_color_attachment_location_state *cal,
+                     uint32_t color_att_count)
+{
+   assert(color_att_count <= MAX_RTS);
+
+   /* The surface states are layed out this way :
+    *   - null surface
+    *   - color attachment 0
+    *   - color attachment 1
+    *   - ...
+    *
+    * Hence we leave 0 if MESA_VK_ATTACHMENT_UNUSED and otherwise add 1 to
+    * the index.
+    */
+   uint32_t map = 0;
+   for (uint32_t i = 0; i < color_att_count; i++) {
+      if (cal->color_map[i] != MESA_VK_ATTACHMENT_UNUSED) {
+         assert(cal->color_map[i] < MAX_RTS);
+         map |= (1 + i) << (cal->color_map[i] * 4);
+      }
+   }
+   return map;
+}
+
 static inline uint64_t
 align_down_npot_u64(uint64_t v, uint64_t a)
 {
    return v - (v % a);
+}
+
+/*
+ * The DRIRC value anv_force_preferred_walk_order is an
+ * enum intel_compute_walk_order value + 1, so that 0 can mean "not set,
+ * use the compiled walk order".
+ *
+ * Returns the default walk_order when the DRIRC value is 0 (not set).
+ */
+static inline enum intel_compute_walk_order
+anv_compute_walk_order(unsigned force_preferred_walk_order, enum intel_compute_walk_order walk_order)
+{
+   if (force_preferred_walk_order == 0)
+      return walk_order;
+
+   assert(force_preferred_walk_order <= INTEL_WALK_ORDER_ZYX + 1);
+   return (enum intel_compute_walk_order)(force_preferred_walk_order - 1);
 }
 
 static inline union isl_color_value
@@ -330,8 +368,8 @@ enum anv_bo_alloc_flags {
     */
    ANV_BO_ALLOC_IMPLICIT_WRITE =          (1 << 7),
 
-   /** Has an address which is visible to the client */
-   ANV_BO_ALLOC_CLIENT_VISIBLE_ADDRESS =  (1 << 8),
+   /** Has an address visible to the client for capture and replay  */
+   ANV_BO_ALLOC_CAPTURE_REPLAY =          (1 << 8),
 
    /** Align the BO's virtual address to match AUX-TT requirements */
    ANV_BO_ALLOC_AUX_TT_ALIGNED =          (1 << 9),
@@ -2477,6 +2515,11 @@ struct anv_gfx_dynamic_state {
    uint32_t first_vue_slot;
 
    /**
+    * Whether the HW has been programmed with non standard sample patterns.
+    */
+   bool non_standard_sample_pattern;
+
+   /**
     * DEPTH and STENCIL attachment write state for Wa_18019816803.
     */
    bool ds_write_state;
@@ -2708,6 +2751,7 @@ struct anv_device {
 
     struct anv_bo *                             dummy_aux_bo;
     struct anv_bo *                             mem_fence_bo;
+    struct anv_bo *                             urb_memory_bo;
 
     /**
      * Workarounds for game bugs.
@@ -6816,6 +6860,10 @@ struct gfx8_border_color {
 
 extern const struct gfx8_border_color anv_default_border_colors[];
 
+union isl_color_value
+anv_sampler_border_color_value(const struct anv_physical_device *pdevice,
+                               VkFormat format, VkClearColorValue value);
+
 struct anv_sampler_state {
    /* Hashing key for embedded samplers */
    struct anv_embedded_sampler_key embedded_key;
@@ -7023,6 +7071,8 @@ struct anv_vid_mem {
 #define ANV_VIDEO_H264_MAX_NUM_REF_FRAME 16
 #define ANV_VIDEO_H265_MAX_NUM_REF_FRAME 16
 #define ANV_VIDEO_H265_HCP_NUM_REF_FRAME 8
+/* The most slice segments the HuC HEVC BRC kernels handle. */
+#define ANV_HUC_HEVC_BRC_MAX_NUM_SLICES 70
 #define ANV_MAX_H265_CTB_SIZE 64
 #define ANV_MAX_VP9_CTB_SIZE 64
 #define ANV_VP9_SCALE_FACTOR_SHIFT 14
@@ -7040,6 +7090,8 @@ struct anv_vid_mem {
 #define ANV_AV1_ROWSTORE_DFLU_OFFSET (1344 * ANV_AV1_ROWSTORE_CACHE_LINE)
 #define ANV_AV1_ROWSTORE_DFLV_OFFSET (1536 * ANV_AV1_ROWSTORE_CACHE_LINE)
 #define ANV_AV1_ROWSTORE_CDEF_OFFSET (1728 * ANV_AV1_ROWSTORE_CACHE_LINE)
+
+#define ANV_H264_ROWSTORE_IPDL_OFFSET (512 * ANV_AV1_ROWSTORE_CACHE_LINE)
 
 enum anv_vid_mem_h264_types {
    ANV_VID_MEM_H264_INTRA_ROW_STORE,

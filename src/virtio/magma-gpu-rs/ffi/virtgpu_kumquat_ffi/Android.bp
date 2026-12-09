@@ -16,10 +16,10 @@ package {
 
 rust_ffi_static {
     name: "libvirtgpu_kumquat_ffi",
-    vendor: true,
     edition: "2021",
     crate_root: "lib.rs",
     crate_name: "virtgpu_kumquat_ffi",
+    vendor: true,
     host_supported: true,
     defaults: [
         "rust_2024_lint_args",

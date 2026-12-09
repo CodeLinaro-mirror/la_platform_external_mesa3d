@@ -1722,11 +1722,13 @@ gather_outputs(struct nir_builder *builder, nir_intrinsic_instr *intr, void *cb_
       /* If the store instruction is executed in a divergent block, the value
        * that's stored in the output becomes divergent.
        *
-       * For all shaders except mesh shaders, "divergent" is vertex divergence.
-       * For mesh shaders, it's workgroup divergence.
+       * For all shaders except mesh and geometry shaders, "divergent" is
+       * vertex divergence. For geometry shaders, it's always uniform. For
+       * mesh shaders, it's workgroup divergence.
        */
-      const bool divergent = intr->instr.block->divergent ||
-                             nir_src_is_divergent(&intr->src[0]);
+      const bool divergent = linkage->producer_stage != MESA_SHADER_GEOMETRY &&
+                             (intr->instr.block->divergent ||
+                              nir_src_is_divergent(&intr->src[0]));
 
       if (!out->producer.value.def) {
          /* This is the first store to this output. */
@@ -1760,6 +1762,24 @@ gather_outputs(struct nir_builder *builder, nir_intrinsic_instr *intr, void *cb_
                BITSET_CLEAR(linkage->convergent16_mask, slot);
             else
                UNREACHABLE("invalid store_output type");
+         }
+      }
+
+      /* If the store value is inside a loop, there might be multiple
+       * different store values to the output. This matters for geometry
+       * shaders because they can each be for a different vertex.
+       *
+       * TODO: This can disable uniform expression propagation and promotion
+       * of convergent varyings to flat. We should use some kind of proper
+       * loop invariance analysis to determine equility of output values.
+       */
+      if (linkage->producer_stage == MESA_SHADER_GEOMETRY && !nir_scalar_is_const(value)) {
+         for (nir_cf_node *node = &nir_def_instr(value.def)->block->cf_node;
+            node->type != nir_cf_node_function; node = node->parent) {
+            if (node->type == nir_cf_node_loop) {
+               BITSET_CLEAR(linkage->output_equal_mask, slot);
+               break;
+            }
          }
       }
 
@@ -6054,11 +6074,17 @@ nir_opt_varyings(nir_shader *producer, nir_shader *consumer, bool spirv,
     * divergence information.
     */
    if (consumer->info.stage == MESA_SHADER_FRAGMENT) {
-      nir_divergence_options divergence_options =
-         producer->info.stage == MESA_SHADER_MESH ?
-               nir_divergence_across_subgroups : nir_divergence_vertex;
-
-      nir_custom_divergence_analysis(producer, divergence_options);
+      switch (producer->info.stage) {
+      case MESA_SHADER_MESH:
+         nir_custom_divergence_analysis(producer, nir_divergence_across_subgroups);
+         break;
+      case MESA_SHADER_VERTEX:
+      case MESA_SHADER_TESS_EVAL:
+         nir_custom_divergence_analysis(producer, nir_divergence_vertex);
+         break;
+      default:
+         break;
+      }
    }
 
    /* This also removes dead varyings. */

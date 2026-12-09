@@ -34,16 +34,16 @@ cc_library_headers {
 
 cc_library_static {
     name: "gfxstream_vk_stubs",
+    cpp_std: "c++17",
     vendor: true,
     host_supported: true,
-    cpp_std: "c++17",
     defaults: [
         "_trial_c",
         "_trial_msvc",
         "_trial_soong_c",
         "_trial_soong_cpp",
-        "aosp_mesa3d_cpp_project_args",
         "gfxstream_guest_args",
+        "aosp_mesa3d_cpp_project_args",
     ],
     header_libs: select((arch(), os()), {
         ("x86_64", "linux_glibc"): [

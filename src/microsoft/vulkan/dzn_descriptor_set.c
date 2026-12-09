@@ -1714,6 +1714,9 @@ dzn_descriptor_set_init(struct dzn_descriptor_set *set,
 static void
 dzn_descriptor_set_finish(struct dzn_descriptor_set *set)
 {
+   if (!set->layout)
+      return;
+
    vk_object_base_finish(&set->base);
    set->pool = NULL;
    set->layout = NULL;
@@ -1727,6 +1730,9 @@ dzn_descriptor_pool_destroy(struct dzn_descriptor_pool *pool,
       return;
 
    struct dzn_device *device = container_of(pool->base.device, struct dzn_device, vk);
+
+   for (uint32_t s = 0; s < pool->set_count; s++)
+      dzn_descriptor_set_finish(&pool->sets[s]);
 
    if (device->bindless) {
       if (pool->bindless.buf)
@@ -1960,7 +1966,7 @@ dzn_descriptor_heap_pool_alloc_slots(struct dzn_descriptor_heap_pool *pool,
             dzn_descriptor_heap_init(&new_heap->heap, device, pool->type,
                                      heap_desc_count, pool->shader_visible);
          if (result != VK_SUCCESS) {
-            vk_free(&device->vk.alloc, new_heap);
+            vk_free(pool->alloc, new_heap);
             return result;
          }
       }

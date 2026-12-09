@@ -1277,6 +1277,31 @@ try_skip_const_branch(pr_opt_ctx& ctx, aco_ptr<Instruction>& branch)
 }
 
 void
+set_dead_defs_to_null(pr_opt_ctx& ctx, aco_ptr<Instruction>& instr)
+{
+   /* NULL sgpr was a GFX10 addition, and it can't be used as destination
+    * before GFX10_3 according to LLVM:
+    * https://github.com/llvm/llvm-project/commit/77851cc1cfb9037801c5ab2aa6f0877f4d31fa40
+    */
+   if (ctx.program->gfx_level < GFX10_3 || instr->definitions.empty())
+      return;
+
+   Definition* def;
+   if (instr->isVOP3() && instr->definitions.size() >= 2)
+      def = &instr->definitions[1];
+   else if (instr->isSOP1() || instr->isSOP2())
+      def = &instr->definitions[0];
+   else
+      return;
+
+   if (!def->isTemp() || ctx.uses[def->tempId()] > 0 || def->physReg() == scc ||
+       def->regClass().type() != RegType::sgpr)
+      return;
+
+   *def = Definition(sgpr_null, def->regClass());
+}
+
+void
 process_instruction(pr_opt_ctx& ctx, aco_ptr<Instruction>& instr)
 {
    /* Don't try to optimize instructions which are already dead. */
@@ -1341,6 +1366,8 @@ optimize_postRA(Program* program)
       for (aco_ptr<Instruction>& instr : block.instructions) {
          if (!instr || is_dead(ctx.uses, instr.get()))
             continue;
+
+         set_dead_defs_to_null(ctx, instr);
 
          instructions.emplace_back(std::move(instr));
       }

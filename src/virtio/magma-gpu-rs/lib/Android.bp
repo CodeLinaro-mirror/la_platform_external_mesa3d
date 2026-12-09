@@ -16,10 +16,10 @@ package {
 
 rust_library {
     name: "libmagma_gpu",
-    vendor: true,
     edition: "2021",
     crate_root: "lib.rs",
     crate_name: "magma_gpu",
+    vendor: true,
     host_supported: true,
     defaults: [
         "rust_global_args",

@@ -25,14 +25,14 @@ cc_defaults {
 
 cc_library_static {
     name: "mesa_util_c11",
-    vendor: true,
     c_std: "c11",
+    vendor: true,
     host_supported: true,
     defaults: [
+        "mesa_util_c11_c_flags",
         "_trial_msvc",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
-        "mesa_util_c11_c_flags",
     ],
     header_libs: [
         "inc_util_c11",

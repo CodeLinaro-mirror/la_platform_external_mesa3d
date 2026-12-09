@@ -68,8 +68,8 @@ class Optimizer : public testing::Test {
 
       out = jay_scalar(GPR, 32, 8);
       wx = jay_scalar(TEST_FILE, 32, 1);
-      wy = jay_scalar(TEST_FILE, 32, 1);
-      wz = jay_scalar(TEST_FILE, 32, 1);
+      wy = jay_scalar(TEST_FILE, 32, 2);
+      wz = jay_scalar(TEST_FILE, 32, 3);
    }
 
    ~Optimizer()
@@ -90,7 +90,7 @@ static enum jay_type float_types[] = {
 TEST_F(Optimizer, Copyprop)
 {
    CASEB(jay_ADD(b, JAY_TYPE_U32, out, wx, after ? wy : jay_MOV_u32(b, wy)));
-   CASEB(jay_ADD(b, JAY_TYPE_U32, out, wx, after ? wy : jay_MOV_u32(b, wy)));
+   CASEB(jay_ADD(b, JAY_TYPE_U32, out, after ? wx : jay_MOV_u32(b, wx), wy));
 }
 
 TEST_F(Optimizer, FusedNeg)
@@ -235,7 +235,7 @@ TEST_F(Optimizer, IfNot)
       if (after) {
          jay_add_predicate(b, jay_IF(b), jay_negate(flag), jay_null());
       } else {
-         jay_NOT(b, flag2, flag);
+         jay_NOT(b, JAY_TYPE_U32, flag2, flag);
          jay_add_predicate(b, jay_IF(b), flag2, jay_null());
       }
    });
@@ -306,7 +306,7 @@ TEST_F(Optimizer, FloatMismatchConditionalMods)
       GEN_CONDITION_LT,
    };
 
-   for (unsigned i = 0; i < 2; ++i) {
+   for (unsigned i = 0; i < ARRAY_SIZE(mods); ++i) {
       NEGCASE({
          jay_def flag = jay_alloc_def(b, FLAG, 32, 1);
          jay_def x = jay_alloc_def(b, GPR, 32, 1);
@@ -342,6 +342,24 @@ TEST_F(Optimizer, PredicateLogic)
          jay_SEL(b, JAY_TYPE_U32, out, x, 123, flag3);
       });
    }
+}
+
+TEST_F(Optimizer, PredicatedCopyprop)
+{
+   NEGCASE({
+      jay_def x = jay_alloc_def(b, UGPR, 32, 1);
+      jay_def y = jay_alloc_def(b, UGPR, 32, 1);
+      jay_BROADCAST_IMM(b, x, wx, 0);
+      jay_BROADCAST_IMM(b, y, wy, 0);
+      jay_def value = jay_ADD_u32(b, x, y);
+      jay_def flag = jay_alloc_def(b, FLAG, 32, 1);
+      jay_CMP(b, JAY_TYPE_U32, GEN_CONDITION_NE, flag, wx, wy);
+
+      /* Keep the fallback out of the U32 backward-propagation match. */
+      jay_def fallback = jay_alloc_def(b, GPR, 32, 1);
+      jay_ADD(b, JAY_TYPE_F32, fallback, wx, wy);
+      jay_add_predicate(b, jay_MOV(b, out, value), flag, fallback);
+   });
 }
 
 TEST_F(Optimizer, BogusCopyprop)

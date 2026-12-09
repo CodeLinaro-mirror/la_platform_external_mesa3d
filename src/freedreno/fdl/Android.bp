@@ -90,18 +90,18 @@ cc_defaults {
 
 cc_library_static {
     name: "freedreno_layout",
-    vendor: true,
     c_std: "c11",
     cpp_std: "c++17",
+    vendor: true,
     defaults: [
+        "freedreno_layout_c_flags",
+        "freedreno_layout_cpp_flags",
         "_trial_soong_c",
+        "no_override_init_args",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
         "aosp_mesa3d_cpp_link_args",
         "aosp_mesa3d_cpp_project_args",
-        "freedreno_layout_c_flags",
-        "freedreno_layout_cpp_flags",
-        "no_override_init_args",
     ],
     header_libs: select((arch(), os()), {
         ("arm64", "android"): [
@@ -184,7 +184,6 @@ cc_library_static {
             "libnativewindow",
             "libsync",
             "libz",
-            "libzstd",
         ],
         (default, default): [],
     }),
@@ -192,17 +191,17 @@ cc_library_static {
 
 cc_binary {
     name: "fd5_layout",
-    vendor: true,
     c_std: "c11",
     cpp_std: "c++17",
     enabled: false,
+    vendor: true,
     defaults: [
+        "fd5_layout_c_flags",
+        "fd5_layout_cpp_flags",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
         "aosp_mesa3d_cpp_link_args",
         "aosp_mesa3d_cpp_project_args",
-        "fd5_layout_c_flags",
-        "fd5_layout_cpp_flags",
     ],
     header_libs: select((arch(), os()), {
         ("arm64", "android"): [
@@ -273,7 +272,6 @@ cc_binary {
             "libnativewindow",
             "libsync",
             "libz",
-            "libzstd",
         ],
         (default, default): [],
     }),
@@ -281,17 +279,17 @@ cc_binary {
 
 cc_binary {
     name: "fd6_layout",
-    vendor: true,
     c_std: "c11",
     cpp_std: "c++17",
     enabled: false,
+    vendor: true,
     defaults: [
+        "fd6_layout_c_flags",
+        "fd6_layout_cpp_flags",
         "aosp_mesa3d_c_link_args",
         "aosp_mesa3d_c_project_args",
         "aosp_mesa3d_cpp_link_args",
         "aosp_mesa3d_cpp_project_args",
-        "fd6_layout_c_flags",
-        "fd6_layout_cpp_flags",
     ],
     header_libs: select((arch(), os()), {
         ("arm64", "android"): [
@@ -362,7 +360,6 @@ cc_binary {
             "libnativewindow",
             "libsync",
             "libz",
-            "libzstd",
         ],
         (default, default): [],
     }),

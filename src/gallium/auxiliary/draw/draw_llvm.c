@@ -3550,8 +3550,7 @@ draw_tes_llvm_fetch_patch_input(const struct lp_build_tes_iface *tes_iface,
 
 static void
 draw_tes_llvm_generate(struct draw_llvm *llvm,
-                       struct draw_tes_llvm_variant *variant,
-                       enum mesa_prim prim_mode)
+                       struct draw_tes_llvm_variant *variant)
 {
    struct gallivm_state *gallivm = variant->gallivm;
    LLVMContextRef context = gallivm->context;
@@ -3719,7 +3718,7 @@ draw_tes_llvm_generate(struct draw_llvm *llvm,
             LLVMValueRef idx = LLVMBuildAdd(builder, lp_loop.counter, lp_build_const_int32(gallivm, j), "");
             LLVMValueRef tc_val;
             if (i == 2) {
-               if (prim_mode == MESA_PRIM_TRIANGLES) {
+               if (variant->key.prim_mode == MESA_PRIM_TRIANGLES) {
                   tc_val = lp_build_const_float(gallivm, 1.0);
                   tc_val = LLVMBuildFSub(builder, tc_val, lp_build_pointer_get2(builder, flt_type, tess_coord[0], idx), "");
                   tc_val = LLVMBuildFSub(builder, tc_val, lp_build_pointer_get2(builder, flt_type, tess_coord[1], idx), "");
@@ -3782,15 +3781,11 @@ draw_tes_llvm_create_variant(struct draw_llvm *llvm,
                              const struct draw_tes_llvm_variant_key *key)
 {
    struct draw_tes_llvm_variant *variant;
-   struct llvm_tess_ctrl_shader *tcs = llvm_tess_ctrl_shader(llvm->draw->tcs.tess_ctrl_shader);
    struct llvm_tess_eval_shader *shader = llvm_tess_eval_shader(llvm->draw->tes.tess_eval_shader);
    char module_name[64];
    unsigned char ir_blake3_cache_key[BLAKE3_KEY_LEN];
    struct lp_cached_code cached = { 0 };
    bool needs_caching = false;
-   enum mesa_prim prim_mode = shader->base.tess_info.prim_mode;
-   if (tcs)
-      prim_mode |= tcs->base.tess_info.prim_mode;
 
    variant = MALLOC(sizeof *variant +
                     shader->variant_key_size - sizeof variant->key);
@@ -3828,7 +3823,7 @@ draw_tes_llvm_create_variant(struct draw_llvm *llvm,
       draw_tes_llvm_dump_variant_key(&variant->key);
    }
 
-   draw_tes_llvm_generate(llvm, variant, prim_mode);
+   draw_tes_llvm_generate(llvm, variant);
 
    gallivm_compile_module(variant->gallivm);
 
@@ -3901,6 +3896,10 @@ draw_tes_llvm_make_variant_key(struct draw_llvm *llvm, char *store)
    key->clamp_vertex_color = llvm->draw->rasterizer->clamp_vertex_color &&
       llvm->draw->gs.geometry_shader == NULL;
 
+   key->prim_mode = llvm->draw->tes.tess_eval_shader->tess_info.prim_mode;
+   if (llvm->draw->tcs.tess_ctrl_shader)
+      key->prim_mode |= llvm->draw->tcs.tess_ctrl_shader->tess_info.prim_mode;
+
    /* All variants of this shader will have the same value for
     * nr_samplers.  Not yet trying to compact away holes in the
     * sampler array.
@@ -3948,6 +3947,7 @@ draw_tes_llvm_dump_variant_key(struct draw_tes_llvm_variant_key *key)
    if (key->primid_needed)
       debug_printf("prim id output %d\n", key->primid_output);
    debug_printf("clamp_vertex_color = %u\n", key->clamp_vertex_color);
+   debug_printf("prim_mode = %u\n", key->prim_mode);
    for (unsigned i = 0 ; i < key->nr_sampler_views; i++) {
       debug_printf("sampler[%i].src_format = %s\n", i,
                    util_format_name(sampler[i].texture_state.format));
